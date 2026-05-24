@@ -1,0 +1,22 @@
+spring:
+  application:
+    name: gateway  # 服务名，用于配置中心的 dataId 前缀和服务注册
+  cloud:
+    nacos:
+      # 配置中心配置
+      config:
+        server-addr: localhost:8848  # Nacos 集群地址
+        namespace: public  # 命名空间（默认 public，多环境隔离可自定义）
+        username: nacos  # Nacos 控制台用户名（默认 nacos）
+        password: nacos  # Nacos 控制台密码（默认 nacos）
+      # 服务注册发现配置
+      discovery:
+        server-addr: localhost:8848  # 与配置中心地址一致
+        namespace: public  # 需与配置中心的 namespace 一致
+        group: DEFAULT_GROUP
+        username: nacos
+        password: nacos
+  config:
+    import:
+      - nacos:${spring.application.name}.yaml?group=DEFAULT_GROUP&refreshEnabled=true
+      - nacos:common-config.yaml?group=DEFAULT_GROUP&refreshEnabled=true
