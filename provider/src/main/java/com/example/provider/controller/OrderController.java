@@ -6,6 +6,7 @@ import com.example.provider.service.OrderService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+
 import java.util.List;
 
 @RestController
@@ -26,7 +27,7 @@ public class OrderController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<OrderDTO> getOrder(@PathVariable Long id) {
+    public ResponseEntity<OrderDTO> getOrder(@PathVariable(name = "id") Long id) {
         OrderDTO order = orderService.getOrderById(id);
         if (order == null) {
             return ResponseEntity.notFound().build();
@@ -35,7 +36,7 @@ public class OrderController {
     }
 
     @GetMapping("/no/{orderNo}")
-    public ResponseEntity<OrderDTO> getOrderByNo(@PathVariable String orderNo) {
+    public ResponseEntity<OrderDTO> getOrderByNo(@PathVariable(name = "orderNo") String orderNo) {
         OrderDTO order = orderService.getOrderByNo(orderNo);
         if (order == null) {
             return ResponseEntity.notFound().build();
@@ -44,7 +45,7 @@ public class OrderController {
     }
 
     @GetMapping("/user/{userId}")
-    public ResponseEntity<List<OrderDTO>> listOrdersByUserId(@PathVariable Long userId) {
+    public ResponseEntity<List<OrderDTO>> listOrdersByUserId(@PathVariable(name = "userId") Long userId) {
         return ResponseEntity.ok(orderService.listOrdersByUserId(userId));
     }
 }

@@ -5,6 +5,7 @@ import com.example.provider.service.ProductService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+
 import java.util.List;
 
 @RestController
@@ -20,7 +21,7 @@ public class ProductController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<ProductDTO> getProduct(@PathVariable Long id) {
+    public ResponseEntity<ProductDTO> getProduct(@PathVariable(name = "id") Long id) {
         ProductDTO product = productService.getProductById(id);
         if (product == null) {
             return ResponseEntity.notFound().build();
@@ -34,13 +35,13 @@ public class ProductController {
     }
 
     @PutMapping("/{id}")
-    public ResponseEntity<Boolean> updateProduct(@PathVariable Long id, @RequestBody ProductDTO productDTO) {
+    public ResponseEntity<Boolean> updateProduct(@PathVariable(name = "id") Long id, @RequestBody ProductDTO productDTO) {
         productDTO.setId(id);
         return ResponseEntity.ok(productService.updateProduct(productDTO));
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Boolean> deleteProduct(@PathVariable Long id) {
+    public ResponseEntity<Boolean> deleteProduct(@PathVariable(name = "id") Long id) {
         return ResponseEntity.ok(productService.deleteProduct(id));
     }
 }
