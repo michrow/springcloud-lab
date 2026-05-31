@@ -1936,6 +1936,393 @@ class OrderControllerIntegrationTest {
 - **外部依赖**：如第三方 API、消息队列，建议 `@MockBean` 避免真实调用
 - **内部服务**：如缓存、数据库，可考虑 `@SpyBean` 测试真实交互
 
+### 10.2.3 webEnvironment 选项详解
+
+`@SpringBootTest` 的 `webEnvironment` 选项控制是否启动真实的 Web 服务器。
+
+| 选项 | 说明 | 使用场景 |
+|------|------|---------|
+| `MOCK`（默认） | Mock Servlet 环境，不启动真实 Tomcat | Controller 测试用 `@WebMvcTest` |
+| `DEFINED_PORT` | 启动真实服务器，使用 `application.yml` 中定义的端口 | 需要固定端口 |
+| `RANDOM_PORT` | 启动真实服务器，使用随机端口 | 集成测试、端到端测试 |
+| `NONE` | 不启动任何 Web 环境 | 纯 Service/Mapper 测试 |
+
+**为什么集成测试常用 RANDOM_PORT？**
+
+```java
+// ❌ 不指定 webEnvironment（默认 MOCK）
+@SpringBootTest
+class IntegrationTest {
+    // 不启动真实 Tomcat，无法用 http://localhost:8080/ 调用
+}
+
+// ✅ 使用 RANDOM_PORT
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class IntegrationTest {
+    // 启动真实 Tomcat，随机端口（如 54321）
+    // 可以用 http://localhost:54321/api/ 调用
+}
+```
+
+**场景说明**：
+
+| 场景 | 是否需要 webEnvironment | 说明 |
+|------|------------------------|------|
+| **纯 Mapper/Service 测试** | ❌ 不需要 | 只测试数据库，不需要启动 Web 服务器 |
+| **使用 @WebMvcTest** | ❌ 不需要 | MockMvc 自己模拟请求，不需要启动真实服务器 |
+| **使用 @AutoConfigureMockMvc** | ❌ 不需要 | MockMvc 在内存中模拟请求，不需要真实端口 |
+| **使用 TestRestTemplate** | ✅ 需要 RANDOM_PORT | 真实 HTTP 客户端，需要启动真实服务器 |
+| **微服务真实服务调用** | ✅ 需要 RANDOM_PORT | 服务注册到 Nacos，需要真实端口 |
+
+**使用 RANDOM_PORT 的典型场景**：
+
+```java
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@ActiveProfiles("integration-test")
+class OrderServiceIntegrationTest {
+
+    @Autowired
+    private TestRestTemplate restTemplate;
+
+    @LocalServerPort  // 自动注入随机端口
+    private int port;
+
+    @Test
+    void testCreateOrder() {
+        // 启动真实服务器，可以发送真实 HTTP 请求
+        String baseUrl = "http://localhost:" + port;
+        
+        ResponseEntity<OrderDTO> response = restTemplate.getForEntity(
+            baseUrl + "/api/orders/1",
+            OrderDTO.class
+        );
+        
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+    }
+}
+```
+
+### 10.2.4 集成测试配置分层
+
+为了区分不同类型的测试，建议配置多套测试环境配置文件。
+
+**配置文件结构**：
+
+```
+src/test/resources/
+├── application-test.yml               ← 快速单元测试配置（Mapper 层集成测试）
+├── application-integration-test.yml  ← Controller 层集成测试配置
+└── db/
+    ├── schema-h2.sql                ← H2 建表脚本
+    └── data-h2.sql                  ← H2 测试数据
+```
+
+**application-test.yml（Mapper 层测试）**：
+
+```yaml
+spring:
+  config:
+    import: ""
+  cloud:
+    nacos:
+      config:
+        enabled: false
+      discovery:
+        enabled: false
+  datasource:
+    dynamic:
+      primary: h2
+      datasource:
+        h2:
+          driver-class-name: org.h2.Driver
+          url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;MODE=MySQL
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:db/schema-h2.sql
+      data-locations: classpath:db/data-h2.sql
+```
+
+**application-integration-test.yml（Controller 层集成测试）**：
+
+```yaml
+spring:
+  application:
+    name: provider
+  cloud:
+    nacos:
+      config:
+        server-addr: localhost:8848
+        namespace: public
+        username: nacos
+        password: nacos
+      discovery:
+        server-addr: localhost:8848
+        namespace: public
+        group: DEFAULT_GROUP
+        username: nacos
+        password: nacos
+  config:
+    import:
+      - nacos:${spring.application.name}.yaml?group=DEFAULT_GROUP&refreshEnabled=true
+      - nacos:common-config.yaml?group=DEFAULT_GROUP&refreshEnabled=true
+  datasource:
+    dynamic:
+      primary: master
+      strict: false
+      datasource:
+        master:
+          driver-class-name: com.mysql.cj.jdbc.Driver
+          url: jdbc:mysql://localhost:3306/mall?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+          username: root
+          password: root
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:db/schema-h2.sql
+      data-locations: classpath:db/data-h2.sql
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+```
+
+**H2 数据库脚本幂等性**：
+
+```sql
+-- schema-h2.sql：每次执行前先删除表，确保幂等性
+DROP TABLE IF EXISTS order_item;
+DROP TABLE IF EXISTS order_info;
+DROP TABLE IF EXISTS product;
+
+CREATE TABLE product (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(200) NOT NULL,
+    price DECIMAL(10, 2) NOT NULL,
+    stock INT NOT NULL DEFAULT 0,
+    category VARCHAR(100),
+    status TINYINT NOT NULL DEFAULT 1,
+    deleted TINYINT NOT NULL DEFAULT 0,
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE order_info (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    order_no VARCHAR(64) NOT NULL UNIQUE,
+    user_id BIGINT NOT NULL,
+    total_amount DECIMAL(10, 2) NOT NULL,
+    status TINYINT NOT NULL DEFAULT 0,
+    remark VARCHAR(500),
+    deleted TINYINT NOT NULL DEFAULT 0,
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_order_info_order_no ON order_info(order_no);
+CREATE INDEX idx_order_info_user_id ON order_info(user_id);
+
+-- data-h2.sql：清理现有数据再插入
+DELETE FROM order_item;
+DELETE FROM order_info;
+DELETE FROM product;
+
+INSERT INTO product (name, price, stock, category, status, create_time, update_time) VALUES
+('iPhone 15 Pro', 8999.00, 100, '手机', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+('MacBook Pro 14', 14999.00, 50, '电脑', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+```
+
+**测试类使用对应的配置文件**：
+
+```java
+// Mapper 层集成测试
+@SpringBootTest
+@ActiveProfiles("test")  // 使用 application-test.yml
+@Transactional
+class ProductMapperTest { }
+
+// Controller 层集成测试
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("integration-test")  // 使用 application-integration-test.yml
+@Transactional
+class OrderControllerIntegrationTest { }
+```
+
+**测试配置分层总结**：
+
+| 测试类型 | 注解 | 配置文件 | 使用场景 |
+|---------|------|----------|---------|
+| **Mapper 单元测试** | `@SpringBootTest` + `@ActiveProfiles("test")` | application-test.yml | 测试 SQL 正确性 |
+| **Controller 单元测试** | `@ExtendWith(MockitoExtension.class)` | 不需要 | 测试 Controller 业务逻辑 |
+| **Controller 集成测试** | `@SpringBootTest` + `@ActiveProfiles("integration-test")` | application-integration-test.yml | 测试完整 HTTP 流程 |
+
+### 10.2.5 微服务集成测试策略
+
+在 Spring Cloud 微服务架构中，集成测试需要考虑服务注册和调用问题。
+
+**微服务集成测试场景分析**：
+
+| 场景 | 是否需要 RANDOM_PORT | 说明 |
+|------|---------------------|------|
+| **服务注册到 Nacos** | ✅ 需要 | 服务需要真实端口才能被注册和发现 |
+| **调用其他微服务** | ✅ 需要 | 需要真实 HTTP 请求访问其他服务 |
+| **被其他服务调用** | ✅ 需要 | 其他服务需要能通过网络访问当前服务 |
+| **纯内部逻辑测试** | ❌ 不需要 | 只测试 Service/Mapper，不对外暴露 |
+| **Mock 其他服务** | ❌ 不需要 | 使用 `@MockBean` 模拟依赖 |
+
+**微服务集成测试配置**：
+
+```java
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@ActiveProfiles("integration-test")
+class OrderServiceIntegrationTest {
+
+    @Autowired
+    private RestTemplate restTemplate;
+
+    @LocalServerPort
+    private int port;
+
+    @Test
+    void testCreateOrderWithRemoteProductService() {
+        // 1. 当前服务注册到 Nacos（使用 RANDOM_PORT）
+        // 2. 通过服务发现获取 ProductService 地址
+        String productServiceUrl = discoverServiceFromNacos("product-service");
+        
+        // 3. 调用远程服务
+        ResponseEntity<ProductDTO> response = restTemplate.getForEntity(
+            productServiceUrl + "/api/products/1",
+            ProductDTO.class
+        );
+        
+        // 4. 使用返回的商品信息创建订单
+        OrderDTO order = orderService.createOrder(response.getBody(), 2);
+    }
+}
+```
+
+**如果不需要真实服务调用**（推荐，大部分场景）：
+
+```java
+@SpringBootTest
+@ActiveProfiles("integration-test")
+class OrderServiceTest {
+
+    @MockBean
+    private ProductService productService;  // Mock 远程服务
+
+    @Autowired
+    private OrderService orderService;
+
+    @Test
+    void testCreateOrder() {
+        // 不启动真实服务器，Mock 外部依赖
+        when(productService.getProductById(1L)).thenReturn(testProduct);
+        
+        OrderDTO order = orderService.createOrder(createRequest());
+    }
+}
+```
+
+**微服务集成测试策略总结**：
+
+```
+完整集成测试（用于关键业务流程）：
+┌─────────────────────────────────────────────────────────┐
+│ @SpringBootTest(RANDOM_PORT)                          │
+│ + Nacos 注册中心                                      │
+│ + 真实服务调用                                        │
+│ + 测试完整业务链路                                     │
+│ 缺点：需要完整微服务环境，CI/CD 配置复杂                │
+└─────────────────────────────────────────────────────────┘
+
+部分集成测试（推荐用于日常开发）：
+┌─────────────────────────────────────────────────────────┐
+│ @SpringBootTest (默认 MOCK)                           │
+│ + @MockBean 模拟外部服务                              │
+│ + 只测试当前服务内部逻辑                               │
+│ 优点：快速、隔离性好、不需要其他服务                    │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 10.2.6 CI/CD 测试策略
+
+在 CI/CD 流水线中，通常只执行快速反馈的单元测试，集成测试在本地执行或通过特定参数触发。
+
+**策略1：使用 Maven Profile + excludes**
+
+```xml
+<!-- pom.xml -->
+<profiles>
+    <!-- CI 环境：排除集成测试 -->
+    <profile>
+        <id>ci</id>
+        <build>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <configuration>
+                        <excludes>
+                            <exclude>**/*IntegrationTest.java</exclude>
+                        </excludes>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </build>
+    </profile>
+    
+    <!-- 本地环境：不排除集成测试 -->
+    <profile>
+        <id>local</id>
+        <activation>
+            <activeByDefault>true</activeByDefault>
+        </activation>
+    </profile>
+</profiles>
+```
+
+```bash
+# CI/CD 流水线：仅单元测试
+mvn clean test -Pci
+
+# 本地：执行所有测试
+mvn clean test -Plocal
+# 或
+mvn clean test
+```
+
+**策略2：使用 @EnabledIfSystemProperty参数控制**
+
+```java
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("integration-test")
+@EnabledIfSystemProperty(named = "run.integration.tests", matches = "true")
+@Transactional
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+class OrderControllerIntegrationTest {}
+```
+
+```bash
+# 运行特定集成测试
+mvn test -pl provider -Drun.integration.tests=true
+```
+
+**注意**：`excludes` 配置只在不使用 `-Dtest` 参数时生效。`-Dtest` 参数会覆盖 `excludes` 配置，因为它明确指定了要运行的测试类。
+
+**核心原则**：
+1. **单元测试**：快速反馈，在 CI/CD 中必须执行
+2. **集成测试**：需要完整环境，在本地或特定 CI 阶段执行
+3. **端到端测试**：在预发布/测试环境执行，不在 CI 中执行
+
 ### 10.3 @DataJpaTest 详解
 
 ```java
@@ -2412,11 +2799,759 @@ class AsyncServiceTest {
 
 ---
 
-## 十六、常见问题与最佳实践
+## 十六、Spring 测试工具类
+
+Spring Test 模块提供了多个实用的测试工具类，帮助开发者更方便地编写测试。
+
+### 16.1 反射工具：ReflectionTestUtils
+
+**用途**：在单元测试中操作 Spring 容器 Bean 的私有字段、调用私有方法。
+
+**常见场景**：
+- 测试 `@Value` 注入的字段
+- 测试 `@Autowired` 注入的依赖（通过 setter 或直接设置字段）
+- 调用 private 方法进行测试
+
+**Maven 依赖**：
+
+```xml
+<dependency>
+    <groupId>org.springframework</groupId>
+    <artifactId>spring-test</artifactId>
+</dependency>
+<!-- spring-boot-starter-test 已包含 -->
+```
+
+**示例：设置私有字段**
+
+```java
+@Service
+public class UserService {
+
+    @Value("${app.min-age:18}")
+    private int minAge;
+
+    @Autowired
+    private UserRepository userRepository;
+}
+
+class UserServiceTest {
+
+    @InjectMocks
+    private UserService userService;
+
+    @Test
+    void testMinAge() {
+        // 设置被 @Value 注入的私有字段
+        ReflectionTestUtils.setField(userService, "minAge", 21);
+
+        // 现在可以测试依赖该字段的方法
+        boolean result = userService.isAdult(20);
+        assertThat(result).isFalse();
+    }
+}
+```
+
+**示例：调用私有方法**
+
+```java
+@Service
+public class OrderService {
+
+    private boolean validateOrder(Order order) {
+        return order.getAmount() != null && order.getAmount().compareTo(BigDecimal.ZERO) > 0;
+    }
+
+    public void createOrder(Order order) {
+        if (!validateOrder(order)) {
+            throw new IllegalArgumentException("Invalid order");
+        }
+        // 创建订单逻辑...
+    }
+}
+
+class OrderServiceTest {
+
+    @InjectMocks
+    private OrderService orderService;
+
+    @Test
+    void testValidateOrder_WithPrivateMethod() {
+        // 调用私有方法
+        Boolean result = ReflectionTestUtils.invokeMethod(
+            orderService,        // 目标对象
+            "validateOrder",     // 方法名
+            new Order()          // 参数
+        );
+
+        assertThat(result).isFalse();
+    }
+}
+```
+
+**常用方法**：
+
+| 方法 | 说明 |
+|------|------|
+| `setField(target, fieldName, value)` | 设置对象的私有字段值 |
+| `setField(target, fieldName, value, type)` | 设置对象的私有字段值（指定类型） |
+| `invokeMethod(target, methodName, args...)` | 调用对象的私有方法 |
+| `getField(target, fieldName)` | 获取对象的私有字段值 |
+
+### 17.2 测试数据加载：JsonPath 与 JacksonTester
+
+**场景**：测试 JSON 序列化/反序列化，或从 JSON 文件加载测试数据。
+
+#### 17.2.1 使用 JsonPath 解析 JSON
+
+```xml
+<!-- spring-boot-starter-test 已包含 jackson-databind 和 json-path -->
+```
+
+```java
+@Test
+void testJsonPath() {
+    String json = "{\"user\":{\"name\":\"Alice\",\"age\":25},\"orders\":[1,2,3]}";
+
+    // 提取单个值
+    String name = JsonPath.read(json, "$.user.name");
+    assertThat(name).isEqualTo("Alice");
+
+    // 提取嵌套值
+    Integer age = JsonPath.read(json, "$.user.age");
+    assertThat(age).isEqualTo(25);
+
+    // 提取数组
+    List<Integer> orders = JsonPath.read(json, "$.orders");
+    assertThat(orders).containsExactly(1, 2, 3);
+
+    // 提取数组长度
+    int length = JsonPath.read(json, "$.orders.length()");
+    assertThat(length).isEqualTo(3);
+
+    // 带默认值
+    String missing = JsonPath.read(json, "$.missing", "default");
+    assertThat(missing).isEqualTo("default");
+}
+```
+
+#### 17.2.2 使用 JacksonTester 测试 JSON 序列化
+
+```java
+@JsonTest
+class UserJsonTest {
+
+    @Autowired
+    private JacksonTester<User> json;
+
+    @Test
+    void testSerialize() throws IOException {
+        User user = new User(1L, "Alice", "alice@example.com");
+
+        JsonContent<User> result = json.write(user);
+
+        // 验证 JSON 结构
+        assertThat(result).hasJsonPathStringValue("$.name");
+        assertThat(result).hasJsonPathNumberValue("$.id");
+
+        // 验证具体值
+        assertThat(result).extractingJsonPathStringValue("$.name").isEqualTo("Alice");
+        assertThat(result).extractingJsonPathNumberValue("$.id").isEqualTo(1);
+    }
+
+    @Test
+    void testDeserialize() throws IOException {
+        String content = "{\"id\":1,\"name\":\"Bob\",\"email\":\"bob@example.com\"}";
+
+        User user = json.parseObject(content);
+
+        assertThat(user.getId()).isEqualTo(1L);
+        assertThat(user.getName()).isEqualTo("Bob");
+        assertThat(user.getEmail()).isEqualTo("bob@example.com");
+    }
+}
+```
+
+#### 17.2.3 从文件加载测试数据
+
+```java
+// src/test/resources/data/test-user.json
+/*
+{
+  "id": 1,
+  "name": "Test User",
+  "email": "test@example.com",
+  "addresses": [
+    {"city": "Beijing", "zip": "100000"},
+    {"city": "Shanghai", "zip": "200000"}
+  ]
+}
+*/
+
+class TestDataLoader {
+
+    @Test
+    void testLoadUserFromFile() throws IOException {
+        // 方式1：使用 ClassPathResource
+        Resource resource = new ClassPathResource("data/test-user.json");
+        String content = FileCopyUtils.copyToString(
+            new InputStreamReader(resource.getInputStream())
+        );
+
+        User user = objectMapper.readValue(content, User.class);
+        assertThat(user.getName()).isEqualTo("Test User");
+
+        // 方式2：使用 @JsonFile (Spring HATEOAS)
+        // @JsonFile("data/test-user.json") 放在测试类字段上
+    }
+
+    @Test
+    void testLoadMultipleUsers() throws IOException {
+        Resource resource = new ClassPathResource("data/users.json");
+
+        // 解析为列表
+        List<User> users = objectMapper.readValue(
+            resource.getInputStream(),
+            new TypeReference<List<User>>() {}
+        );
+
+        assertThat(users).hasSize(3);
+        assertThat(users).extracting(User::getName)
+            .containsExactly("Alice", "Bob", "Charlie");
+    }
+}
+```
+
+#### 17.2.4 测试数据构建器模式
+
+```java
+// 使用 Lombok @Builder 简化测试数据构建
+class UserBuilder {
+    private Long id = 1L;
+    private String name = "Default User";
+    private String email = "default@example.com";
+    private int age = 18;
+    private List<String> roles = List.of("USER");
+
+    public UserBuilder id(Long id) { this.id = id; return this; }
+    public UserBuilder name(String name) { this.name = name; return this; }
+    public UserBuilder email(String email) { this.email = email; return this; }
+    public UserBuilder age(int age) { this.age = age; return this; }
+    public UserBuilder roles(String... roles) { this.roles = Arrays.asList(roles); return this; }
+
+    public User build() {
+        User user = new User();
+        user.setId(id);
+        user.setName(name);
+        user.setEmail(email);
+        user.setAge(age);
+        user.setRoles(roles);
+        return user;
+    }
+}
+
+// 测试中使用
+@Test
+void testUserCreation() {
+    User admin = User.builder()
+        .id(1L)
+        .name("Admin")
+        .email("admin@example.com")
+        .age(30)
+        .roles("USER", "ADMIN")
+        .build();
+
+    assertThat(admin.getRoles()).contains("ADMIN");
+}
+```
+
+### 17.3 Awaitility 异步测试
+
+**用途**：测试异步操作的完成情况。
+
+```xml
+<dependency>
+    <groupId>org.awaitility</groupId>
+    <artifactId>awaitility</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+```java
+@Test
+void testAsyncOperation() {
+    CompletableFuture<String> future = new CompletableFuture<>();
+
+    // 在另一个线程中设置结果
+    new Thread(() -> {
+        sleep(500);
+        future.complete("Hello");
+    }).start();
+
+    // 等待异步操作完成（最多10秒，每100ms轮询）
+    await()
+        .atMost(10, TimeUnit.SECONDS)
+        .untilAsserted(() -> {
+            assertThat(future.isDone()).isTrue();
+            assertThat(future.get()).isEqualTo("Hello");
+        });
+}
+```
+
+### 17.4 TestConfiguration 与嵌套测试配置
+
+```java
+// 方式1：静态内部类配置
+@SpringBootTest
+class OuterTest {
+
+    @Test
+    void test() { }
+
+    // 嵌套测试类可以有自己的配置
+    @Nested
+    @SpringBootTest
+    class InnerTest {
+        @Test
+        void innerTest() { }
+    }
+}
+
+// 方式2：使用 @TestConfiguration 声明测试专用配置
+@TestConfiguration
+static class TestConfig {
+    @Bean
+    public UserService testUserService() {
+        return new MockUserService();
+    }
+}
+
+@SpringBootTest
+class UserServiceTest {
+
+    @Autowired
+    private ApplicationContext context;
+
+    @Test
+    void testWithTestConfig() {
+        // 方式1：手动注册
+        TestConfig config = new TestConfig();
+        context.getAutowireCapableBeanFactory().autowireBean(config);
+
+        // 方式2：使用 @Import 导入
+        UserService service = context.getBean(UserService.class);
+        assertThat(service).isNotNull();
+    }
+}
+
+// 方式3：使用 @Import 直接导入
+@Import(TestConfig.class)
+@SpringBootTest
+class UserServiceTest2 {
+    // TestConfig 中的 Bean 会覆盖正式配置
+}
+```
+
+---
+
+## 十七、基于内存 Appender 的日志断言
+
+在单元测试中，经常需要验证日志输出是否符合预期。通过自定义内存 Appender 捕获日志事件，可以实现更灵活、更强大的日志断言。
+
+### 17.1 内存 Appender 实现原理
+
+**核心概念**：
+- Logback/Log4j2 等日志框架都支持 Appender（输出目的地）
+- 我们可以创建一个自定义的内存 Appender，将所有日志事件收集到列表中
+- 测试结束后，从列表中提取日志事件进行断言验证
+
+**架构图**：
+
+```
+Logger → MemoryAppender → List<LogEvent>
+                          ↓
+                    测试断言验证
+```
+
+### 17.2 Logback 内存 Appender 实现
+
+**Maven 依赖**：
+
+```xml
+<dependency>
+    <groupId>ch.qos.logback</groupId>
+    <artifactId>logback-classic</artifactId>
+</dependency>
+<!-- spring-boot-starter-web 已包含 -->
+```
+
+**自定义内存 Appender**：
+
+```java
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxy;
+import ch.qos.logback.core.AppenderBase;
+
+public class ListAppender extends AppenderBase<ILoggingEvent> {
+
+    private final List<ILoggingEvent> events = new ArrayList<>();
+
+    @Override
+    protected void append(ILoggingEvent event) {
+        events.add(event);
+    }
+
+    public List<ILoggingEvent> getEvents() {
+        return new ArrayList<>(events);
+    }
+
+    public void clear() {
+        events.clear();
+    }
+
+    public boolean hasEvent(Level level, String message) {
+        return events.stream()
+            .anyMatch(e -> e.getLevel() == level && e.getMessage().contains(message));
+    }
+
+    public long countEvents(Level level) {
+        return events.stream().filter(e -> e.getLevel() == level).count();
+    }
+}
+```
+
+**测试基类**：
+
+```java
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+
+public abstract class LogbackTestBase {
+
+    protected ListAppender listAppender;
+    protected Logger logger;
+
+    @BeforeEach
+    void setUpLogCapture() {
+        listAppender = new ListAppender();
+        listAppender.start();
+
+        // 获取被测试类的 Logger（通常是类名对应的小写类名）
+        logger = (Logger) LoggerFactory.getLogger(getLoggerClass());
+        logger.addAppender(listAppender);
+        logger.setLevel(Level.DEBUG); // 确保捕获所有级别
+    }
+
+    @AfterEach
+    void tearDownLogCapture() {
+        if (listAppender != null) {
+            listAppender.stop();
+            logger.detachAppender(listAppender);
+        }
+    }
+
+    protected abstract Class<?> getLoggerClass();
+}
+```
+
+### 18.3 完整示例：Service 层日志测试
+
+**被测试 Service**：
+
+```java
+@Service
+@Slf4j
+public class OrderService {
+
+    public void createOrder(Order order) {
+        log.info("Creating order for user: {}", order.getUserId());
+        try {
+            // 业务逻辑
+            validateOrder(order);
+            saveOrder(order);
+            log.info("Order created successfully, orderNo: {}", order.getOrderNo());
+        } catch (Exception e) {
+            log.error("Failed to create order: {}", e.getMessage(), e);
+            throw e;
+        }
+    }
+}
+```
+
+**日志测试类**：
+
+```java
+class OrderServiceLogTest extends LogbackTestBase {
+
+    @Autowired
+    private OrderService orderService;
+
+    @Override
+    protected Class<?> getLoggerClass() {
+        return OrderService.class;
+    }
+
+    @Test
+    @DisplayName("创建订单成功时应记录 INFO 日志")
+    void testCreateOrder_Success() {
+        Order order = Order.builder()
+            .userId(1001L)
+            .orderNo("ORD123456")
+            .totalAmount(BigDecimal.valueOf(199.99))
+            .build();
+
+        orderService.createOrder(order);
+
+        List<ILoggingEvent> events = listAppender.getEvents();
+
+        assertThat(events)
+            .hasSize(2)
+            .extracting(ILoggingEvent::getLevel, ILoggingEvent::getFormattedMessage)
+            .containsExactly(
+                tuple(Level.INFO, "Creating order for user: 1001"),
+                tuple(Level.INFO, "Order created successfully, orderNo: ORD123456")
+            );
+    }
+
+    @Test
+    @DisplayName("创建订单失败时应记录 ERROR 日志")
+    void testCreateOrder_Failed() {
+        Order order = Order.builder()
+            .userId(-1L) // 无效用户
+            .build();
+
+        assertThatThrownBy(() -> orderService.createOrder(order))
+            .isInstanceOf(UserNotFoundException.class)
+            .hasMessageContaining("User not found");
+
+        List<ILoggingEvent> events = listAppender.getEvents();
+
+        assertThat(events)
+            .hasSize(1)
+            .satisfies(event -> {
+                assertThat(event.get(0).getLevel()).isEqualTo(Level.ERROR);
+                assertThat(event.get(0).getFormattedMessage()).contains("Failed to create order");
+            });
+
+        ILoggingEvent errorEvent = events.get(0);
+        assertThat(errorEvent.getThrowableProxy()).isNotNull();
+        assertThat(((ThrowableProxy) errorEvent.getThrowableProxy()).getThrowable())
+            .isInstanceOf(UserNotFoundException.class);
+    }
+
+    @Test
+    @DisplayName("应能验证日志中包含特定参数")
+    void testLogContainsUserId() {
+        Order order = Order.builder().userId(8888L).build();
+        orderService.createOrder(order);
+
+        assertThat(listAppender.hasEvent(Level.INFO, "8888")).isTrue();
+        assertThat(listAppender.hasEvent(Level.ERROR, "8888")).isFalse();
+    }
+}
+```
+
+### 18.4 使用 AssertJ 增强日志断言
+
+```java
+import static org.assertj.core.api.Assertions.*;
+import static org.assertj.core.api.HamcrestCondition.*;
+
+import org.hamcrest.Matchers;
+
+@Test
+void testLogAssertions() {
+    logger.info("User {} logged in from {}", "Alice", "192.168.1.1");
+
+    List<ILoggingEvent> events = listAppender.getEvents();
+
+    // 基本断言
+    assertThat(events).hasSize(1);
+
+    // 获取第一条日志
+    ILoggingEvent event = events.get(0);
+
+    // 验证日志级别
+    assertThat(event.getLevel()).isEqualTo(Level.INFO);
+
+    // 验证格式化后的消息（参数已替换）
+    assertThat(event.getFormattedMessage()).isEqualTo("User Alice logged in from 192.168.1.1");
+
+    // 验证原始消息（包含占位符 {}）
+    assertThat(event.getMessage()).isEqualTo("User {} logged in {}");
+
+    // 验证参数
+    assertThat(event.getArgumentArray()).containsExactly("Alice", "192.168.1.1");
+
+    // 验证 MDC（如果使用了 MDC）
+    // logger.info("User {} logged in", "Alice"); // 之前先设置 MDC
+    // assertThat(event.getMDCPropertyMap()).containsEntry("user", "Alice");
+}
+```
+
+### 18.5 验证异常堆栈信息
+
+```java
+@Test
+void testExceptionStackTrace() {
+    try {
+        orderService.processOrder(null);
+    } catch (Exception expected) {
+        // 预期异常
+    }
+
+    List<ILoggingEvent> events = listAppender.getEvents();
+
+    ILoggingEvent errorEvent = events.stream()
+        .filter(e -> e.getLevel() == Level.ERROR)
+        .findFirst()
+        .orElseThrow();
+
+    assertThat(errorEvent.getThrowableProxy()).isNotNull();
+
+    Throwable throwable = ((ThrowableProxy) errorEvent.getThrowableProxy()).getThrowable();
+
+    assertThat(throwable)
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Order cannot be null");
+
+    assertThat(throwable.getStackTrace())
+        .isNotEmpty()
+        .hasAtLeastOneElementOfType(StackTraceElement.class);
+}
+```
+
+### 18.6 捕获特定 Logger 的日志
+
+```java
+@Test
+void testMultipleLoggers() {
+    // 创建两个不同的 Appender
+    ListAppender orderAppender = new ListAppender();
+    ListAppender paymentAppender = new ListAppender();
+    orderAppender.start();
+    paymentAppender.start();
+
+    Logger orderLogger = (Logger) LoggerFactory.getLogger(OrderService.class);
+    Logger paymentLogger = (Logger) LoggerFactory.getLogger(PaymentService.class);
+
+    orderLogger.addAppender(orderAppender);
+    paymentLogger.addAppender(paymentAppender);
+
+    try {
+        orderLogger.info("Order log");
+        paymentLogger.info("Payment log");
+        paymentLogger.error("Payment failed");
+    } finally {
+        orderAppender.stop();
+        paymentAppender.stop();
+        orderLogger.detachAppender(orderAppender);
+        paymentLogger.detachAppender(paymentAppender);
+    }
+
+    assertThat(orderAppender.getEvents())
+        .hasSize(1)
+        .extracting(ILoggingEvent::getFormattedMessage)
+        .containsExactly("Order log");
+
+    assertThat(paymentAppender.getEvents())
+        .hasSize(2)
+        .extracting(ILoggingEvent::getLevel)
+        .containsExactly(Level.INFO, Level.ERROR);
+}
+```
+
+### 18.7 Spring Boot 集成测试中的日志断言
+
+```java
+@SpringBootTest
+class OrderControllerIntegrationTest {
+
+    private ListAppender<ILoggingEvent> logAppender;
+
+    @BeforeEach
+    void setUp() {
+        Logger logger = (Logger) LoggerFactory.getLogger(OrderService.class);
+        logAppender = new ListAppender<>();
+        logAppender.start();
+        logger.addAppender(logAppender);
+    }
+
+    @AfterEach
+    void tearDown() {
+        Logger logger = (Logger) LoggerFactory.getLogger(OrderService.class);
+        logger.detachAppender(logAppender);
+        logAppender.stop();
+    }
+
+    @Test
+    @DisplayName("创建订单时应记录日志")
+    void testCreateOrder_WithLogVerification(MockMvc mvc) throws Exception {
+        mvc.perform(post("/api/orders")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"userId\":1}"))
+            .andExpect(status().isOk());
+
+        assertThat(logAppender.getEvents())
+            .anyMatch(event ->
+                event.getLevel() == Level.INFO &&
+                event.getFormattedMessage().contains("Order created")
+            );
+    }
+}
+```
+
+### 18.8 内存 Appender vs 其他方式对比
+
+| 方式 | 实现复杂度 | 功能强度 | 适用场景 |
+|------|----------|---------|---------|
+| **内存 Appender** | ⭐⭐ 中等 | ⭐⭐⭐⭐ 强大 | 精确断言日志内容、异常、MDC |
+| `OutputCapture` | ⭐ 简单 | ⭐⭐ 基础 | 仅验证字符串包含 |
+| `LogCaptor` | ⭐⭐ 简单 | ⭐⭐⭐ 中等 | 验证日志级别和消息 |
+| Spy/Stub Logger | ⭐⭐⭐ 复杂 | ⭐⭐⭐ 中等 | 特定测试框架配合 |
+
+**内存 Appender 优势**：
+- 可以获取完整的 `ILoggingEvent`，包括日志级别、消息、参数、异常堆栈、MDC 等
+- 不依赖 Spring Test 或第三方库
+- 可以同时捕获多个 Logger 的日志
+- 可以验证异常堆栈信息
+
+### 18.9 常用日志事件断言示例
+
+```java
+@Test
+void testCommonLogAssertions() {
+    logger.info("Processing request from {} at {}", "192.168.1.1", "10:00");
+
+    List<ILoggingEvent> events = listAppender.getEvents();
+    assertThat(events).hasSize(1);
+
+    ILoggingEvent event = events.get(0);
+
+    // 断言日志级别
+    assertThat(event.getLevel()).isIn(Level.INFO, Level.DEBUG, Level.WARN, Level.ERROR);
+
+    // 断言消息包含
+    assertThat(event.getFormattedMessage()).contains("Processing request");
+
+    // 断言参数
+    assertThat(event.getArgumentArray()).contains("192.168.1.1", "10:00");
+
+    // 断言无异常
+    assertThat(event.getThrowableProxy()).isNull();
+
+    // 断言有异常
+    assertThat(event.getThrowableProxy()).isNotNull();
+}
+```
+
+---
+
+## 十八、常见问题与最佳实践
 
 **本章节汇总了单元测试中的常见问题和最佳实践**，帮助开发者避免常见的测试陷阱。
 
-### 16.1 测试隔离问题
+### 18.1 测试隔离问题
 
 ```java
 // 问题：静态变量共享
@@ -2453,7 +3588,7 @@ class GoodTest {
 }
 ```
 
-### 16.2 Mock 对象调用真实方法问题
+### 18.2 Mock 对象调用真实方法问题
 
 ```java
 // 问题：when() 会先调用真实方法
@@ -2479,7 +3614,7 @@ class GoodSpyTest {
 }
 ```
 
-### 16.3 参数化测试参数不匹配
+### 18.3 参数化测试参数不匹配
 
 ```java
 // 问题：参数数量不匹配
@@ -2497,7 +3632,7 @@ void testGood(String name, int age, String email) {
 }
 ```
 
-### 16.4 测试命名规范
+### 18.4 测试命名规范
 
 ```java
 // 推荐：描述性名称
@@ -2535,13 +3670,202 @@ void testWithdrawMoney() {
 }
 ```
 
+### 16.6 Maven Test 命令参数速查
+
+Maven 通过 `maven-surefire-plugin` 执行测试，以下是常用命令参数。
+
+#### 16.6.1 基本测试命令
+
+```bash
+# 运行所有测试
+mvn test
+
+# 运行特定模块的测试
+mvn test -pl provider
+
+# 运行多个模块的测试
+mvn test -pl provider,gateway
+
+# 跳过测试
+mvn clean package -DskipTests
+```
+
+#### 16.6.2 指定测试类
+
+```bash
+# 运行单个测试类
+mvn test -Dtest=ProductControllerTest
+
+# 运行多个测试类（逗号分隔）
+mvn test -Dtest=ProductControllerTest,OrderServiceTest
+
+# 使用通配符匹配测试类
+mvn test -Dtest="*ControllerTest"           # 匹配所有 ControllerTest 结尾的类
+mvn test -Dtest="*Test"                    # 匹配所有 Test 结尾的类
+mvn test -Dtest="**/*IT"                   # 匹配所有 IT 结尾的类（集成测试）
+
+# 排除特定测试类
+mvn test -Dtest="!*IntegrationTest"        # 排除所有 IntegrationTest 结尾的类
+mvn test -Dtest="*Test,!*IntegrationTest"  # 运行 Test 结尾但排除 IntegrationTest
+```
+
+**注意**：`excludes` 配置只在不使用 `-Dtest` 参数时生效。`-Dtest` 会覆盖 pom.xml 中的 excludes 配置。
+
+#### 16.6.3 测试分组（需要 JUnit 5 @Tag）
+
+```bash
+# 运行指定标签的测试
+mvn test -Dgroups="unit"
+
+# 排除指定标签的测试
+mvn test -DexcludedGroups="integration"
+
+# 运行多个标签
+mvn test -Dgroups="unit,integration"
+```
+
+需要在 pom.xml 中配置：
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId>
+    <configuration>
+        <groups>unit</groups>  <!-- 只运行 unit 标签的测试 -->
+    </configuration>
+</plugin>
+```
+
+#### 16.6.4 跳过特定测试
+
+```bash
+# 跳过单元测试
+mvn clean package -DskipTests
+
+# 跳过特定测试类
+mvn test -Dtest="!SkipThisTest"
+
+# 跳过测试失败时继续
+mvn test -Dmaven.test.failure.ignore=true
+```
+
+#### 16.6.5 输出控制
+
+```bash
+# 显示详细测试输出
+mvn test -Dsurefire.useFile=false
+
+# 只运行失败的测试
+mvn test -Dsurefire.rerunFailingTestsCount=2
+
+# 生成测试报告
+mvn test -DgenerateReports=true
+
+# 不生成测试报告
+mvn test -DskipReports=true
+```
+
+#### 16.6.6 并行执行
+
+```bash
+# 启用并行测试
+mvn test -Dparallel=methods
+
+# 指定线程数
+mvn test -DthreadCount=4
+
+# 并行执行 + 线程数
+mvn test -Dparallel=methods -DthreadCount=4
+```
+
+在 pom.xml 中配置：
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId>
+    <configuration>
+        <parallel>methods</parallel>
+        <threadCount>4</threadCount>
+        <perCoreThreadCount>true</perCoreThreadCount>
+    </configuration>
+</plugin>
+```
+
+#### 16.6.7 指定配置文件
+
+```bash
+# 使用指定 profile 运行测试
+mvn test -Pci
+
+# 使用指定 Spring profile
+mvn test -Dspring.profiles.active=test
+```
+
+#### 16.6.8 与 JaCoCo 配合
+
+```bash
+# 运行测试并生成覆盖率报告
+mvn clean test
+
+# 跳过覆盖率检查（仅生成报告）
+mvn test -Djacoco.skip=true
+
+# 指定覆盖率报告输出目录
+mvn test -Djacoco.outputDirectory=target/coverage
+```
+
+#### 16.6.9 常用命令组合
+
+```bash
+# CI/CD 流水线：跳过集成测试，快速反馈
+mvn clean test
+
+# 本地开发：运行所有测试
+mvn test
+
+# 本地开发：运行特定模块的所有测试
+mvn test -pl provider
+
+# 本地开发：运行特定测试类
+mvn test -pl provider -Dtest="*ControllerTest"
+
+# 调试：显示详细输出，运行单个测试
+mvn test -pl provider -Dtest=ProductControllerTest -Dsurefire.useFile=false
+
+# 调试：重新运行上次失败的测试
+mvn test -pl provider -Dsurefire.rerunFailingTestsCount=2
+
+# 预发布：跳过测试，只打包
+mvn clean package -DskipTests
+```
+
+#### 16.6.10 Maven Test 参数速查表
+
+| 参数 | 说明 | 示例 |
+|------|------|------|
+| `-Dtest=ClassName` | 运行指定测试类 | `-Dtest=ProductControllerTest` |
+| `-Dtest=*Pattern*` | 使用通配符匹配 | `-Dtest="*Controller*"` |
+| `-Dtest=!ClassName` | 排除指定测试类 | `-Dtest="!*IntegrationTest"` |
+| `-DskipTests` | 跳过测试（不运行） | `mvn clean package -DskipTests` |
+| `-Dgroups=tag` | 运行指定标签的测试 | `-Dgroups=unit` |
+| `-DexcludedGroups=tag` | 排除指定标签的测试 | `-DexcludedGroups=integration` |
+| `-Dparallel=mode` | 并行执行模式 | `-Dparallel=methods` |
+| `-DthreadCount=n` | 并行线程数 | `-DthreadCount=4` |
+| `-Dsurefire.useFile=false` | 显示详细输出 | `-Dsurefire.useFile=false` |
+| `-Dmaven.test.failure.ignore=true` | 忽略测试失败 | `-Dmaven.test.failure.ignore=true` |
+| `-Dsurefire.rerunFailingTestsCount=n` | 失败重试次数 | `-Dsurefire.rerunFailingTestsCount=2` |
+| `-Djacoco.skip=true` | 跳过 JaCoCo | `-Djacoco.skip=true` |
+| `-Pprofile` | 使用 Maven profile | `-Pci` |
+| `-pl module` | 指定模块 | `-pl provider` |
+
 ---
 
-## 十七、快速参考
+## 十九、快速参考
 
 **本章节提供测试相关知识的快速查阅**，将常用的注解、断言、方法等以速查表的形式呈现，方便在实际开发中快速查找。
 
-### 17.1 常用注解速查
+### 19.1 常用注解速查
 
 ```java
 // 生命周期:
@@ -2578,7 +3902,7 @@ void testWithdrawMoney() {
 @ActiveProfiles  // 激活指定配置
 ```
 
-### 17.2 AssertJ 常用断言
+### 19.2 AssertJ 常用断言
 
 ```
 对象:
@@ -2617,7 +3941,7 @@ assertThatThrownBy(() -> {}).isInstanceOf()
 assertThatExceptionOfType().isThrownBy()
 ```
 
-### 17.3 Mockito 常用方法
+### 19.3 Mockito 常用方法
 
 Mockito 主要用于**模拟（Mock）依赖对象**，使测试更加专注和快速。
 
@@ -2643,9 +3967,9 @@ verifyZeroInteractions(mock);                   // 验证从未调用
 
 ---
 
-## 十八、分层架构测试最佳实践
+## 二十、分层架构测试最佳实践
 
-### 18.1 各层测试职责概述
+### 20.1 各层测试职责概述
 
 在典型的 Spring Boot 分层架构中，测试需要覆盖 Controller 层、Service 层和 DAO/Mapper 层。**每层测试的关注点不同**，合理分配测试资源可以提高测试效率和质量。
 
@@ -2655,9 +3979,9 @@ verifyZeroInteractions(mock);                   // 验证从未调用
 | **Service** | 业务逻辑、事务边界、复杂计算 | 单元测试 | 非常快 |
 | **DAO/Mapper** | SQL 正确性、数据持久化 | 集成测试 | 较慢 |
 
-### 18.2 Controller 层测试
+### 20.2 Controller 层测试
 
-#### 18.2.1 测试目标
+#### 20.2.1 测试目标
 
 Controller 层是系统的对外接口，测试重点包括：
 - **HTTP 状态码**：返回是否符合预期（200、201、400、404、500等）
@@ -3276,3 +4600,2086 @@ class GoodTest {
     }
 }
 ```
+
+---
+
+## 二十一、Testcontainers 容器化测试
+
+**Testcontainers** 是一个 Java 库，它使用 Docker 容器为单元测试提供轻量级、可重复的数据库和服务依赖。与 H2 等内存数据库不同，Testcontainers 使用真实的数据库（如 MySQL、PostgreSQL）进行测试，更接近生产环境。
+
+**核心优势**：
+
+- 使用真实数据库，测试结果更可靠
+- 自动管理容器生命周期
+- 支持多种服务：MySQL、PostgreSQL、MongoDB、Redis、Kafka、Elasticsearch 等
+- 可以在 CI/CD 中使用
+
+### 21.1 Maven 依赖
+
+```xml
+<dependency>
+    <groupId>org.testcontainers</groupId>
+    <artifactId>testcontainers</artifactId>
+    <version>1.19.3</version>
+    <scope>test</scope>
+</dependency>
+
+<!-- JUnit 5 支持 -->
+<dependency>
+    <groupId>org.testcontainers</groupId>
+    <artifactId>junit-jupiter</artifactId>
+    <version>1.19.3</version>
+    <scope>test</scope>
+</dependency>
+
+<!-- MySQL 支持 -->
+<dependency>
+    <groupId>org.testcontainers</groupId>
+    <artifactId>mysql</artifactId>
+    <version>1.19.3</version>
+    <scope>test</scope>
+</dependency>
+
+<!-- Maven plugin 用于 CI/CD -->
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-surefire-plugin</artifactId>
+    <configuration>
+        <!-- 确保 Docker 可用 -->
+        <environmentVariables>
+            <DOCKER_HOST>unix:///var/run/docker.sock</DOCKER_HOST>
+        </environmentVariables>
+    </configuration>
+</plugin>
+```
+
+### 21.2 基本使用：MySQL 容器测试
+
+```java
+@Testcontainers
+@SpringBootTest
+class UserRepositoryTest {
+
+    @Container
+    static MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0")
+        .withDatabaseName("testdb")
+        .withUsername("test")
+        .withPassword("test")
+        .withInitScript("db/schema-mysql.sql");  // 初始化脚本
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", mysql::getJdbcUrl);
+        registry.add("spring.datasource.username", mysql::getUsername);
+        registry.add("spring.datasource.password", mysql::getPassword);
+    }
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Test
+    void testSaveAndFind() {
+        User user = new User("Alice", "alice@example.com");
+        userRepository.save(user);
+
+        Optional<User> found = userRepository.findByEmail("alice@example.com");
+
+        assertThat(found).isPresent();
+        assertThat(found.get().getName()).isEqualTo("Alice");
+    }
+}
+```
+
+### 21.3 更简洁的写法：@TestPropertySource
+
+```java
+@Testcontainers
+@SpringBootTest
+@ActiveProfiles("testcontainers")
+class OrderRepositoryTest {
+
+    @Container
+    static MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0")
+        .withDatabaseName("orders")
+        .withUsername("root")
+        .withPassword("test");
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", mysql::getJdbcUrl);
+        registry.add("spring.datasource.driver-class-name", () -> "com.mysql.cj.jdbc.Driver");
+    }
+
+    @Autowired
+    private OrderMapper orderMapper;
+
+    @Test
+    void testInsertBatch() {
+        List<Order> orders = IntStream.range(0, 100)
+            .mapToObj(i -> Order.builder()
+                .orderNo("ORD-" + i)
+                .userId((long) i)
+                .totalAmount(BigDecimal.valueOf(i * 10))
+                .build())
+            .collect(Collectors.toList());
+
+        orderMapper.insertBatch(orders);
+
+        List<Order> found = orderMapper.selectList(null);
+        assertThat(found).hasSize(100);
+    }
+}
+```
+
+### 20.4 服务依赖：同时启动多个容器
+
+```java
+@Testcontainers
+@SpringBootTest
+class ProductServiceIntegrationTest {
+
+    @Container
+    static MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0")
+        .withDatabaseName("products");
+
+    @Container
+    static GenericContainer<?> redis = new GenericContainer<>("redis:7-alpine")
+        .withExposedPorts(6379);
+
+    @Container
+    static GenericContainer<?> kafka = new GenericContainer<>("confluentinc/cp-kafka:7.5.0")
+        .withExposedPorts(9092)
+        .withEnv("KAFKA_ZOOKEEPER_CONNECT", "zookeeper:2181")
+        .withEnv("KAFKA_ADVERTISED_LISTENERS", "PLAINTEXT://localhost:9092");
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", mysql::getJdbcUrl);
+        registry.add("spring.data.redis.host", redis::getHost);
+        registry.add("spring.data.redis.port", () -> redis.getMappedPort(6379));
+        registry.add("spring.kafka.bootstrap-servers", () ->
+            kafka.getHost() + ":" + kafka.getMappedPort(9092));
+    }
+
+    @Autowired
+    private ProductService productService;
+
+    @Autowired
+    private RedisTemplate<String, Object> redisTemplate;
+
+    @Test
+    void testProductCache() {
+        Product product = productService.getProductById(1L);
+
+        // 验证 Redis 缓存
+        String cached = (String) redisTemplate.opsForValue().get("product:1");
+        assertThat(cached).isNotNull();
+    }
+}
+```
+
+### 20.5 共享容器（提升测试速度）
+
+```java
+public abstract class SharedMySQLTest {
+
+    @Container
+    protected static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0")
+        .withDatabaseName("testdb")
+        .withUsername("test")
+        .withPassword("test")
+        .withInitScript("db/schema.sql")
+        .withReuse(true);  // 启用容器重用
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", mysql::getJdbcUrl);
+        registry.add("spring.datasource.username", mysql::getUsername);
+        registry.add("spring.datasource.password", mysql::getPassword);
+    }
+}
+
+// 子类测试类
+class UserRepositoryTest extends SharedMySQLTest {
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Test
+    void testUser() {
+        // 使用共享的 MySQL 容器
+    }
+}
+
+class OrderRepositoryTest extends SharedMySQLTest {
+
+    @Autowired
+    private OrderRepository orderRepository;
+
+    @Test
+    void testOrder() {
+        // 使用同一个 MySQL 容器
+    }
+}
+```
+
+### 20.6 Testcontainers vs H2 对比
+
+| 特性 | Testcontainers | H2 内存数据库 |
+|------|---------------|--------------|
+| 数据库类型 | 真实 MySQL/PostgreSQL | 模拟的 H2 |
+| SQL 兼容 | 100% 兼容 | 可能存在差异 |
+| 性能 | 较慢（容器启动） | 非常快 |
+| 测试可靠性 | 高（接近生产） | 中等 |
+| CI/CD 支持 | 需要 Docker | 原生支持 |
+| 数据持久化 | 支持 | 不支持 |
+
+**建议**：
+- **单元测试**：使用 H2，快速反馈
+- **集成测试**：使用 Testcontainers，更可靠
+- **关键业务测试**：使用 Testcontainers，确保正确性
+
+---
+
+## 二十二、Spring Security 测试
+
+Spring Security 提供了专门的测试支持，用于验证认证和授权逻辑。
+
+### 22.1 Maven 依赖
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-security</artifactId>
+</dependency>
+
+<dependency>
+    <groupId>org.springframework.security</groupId>
+    <artifactId>spring-security-test</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+### 22.2 @WithMockUser 模拟用户
+
+```java
+@SpringBootTest
+@AutoConfigureMockMvc
+class UserControllerSecurityTest {
+
+    @Autowired
+    private MockMvc mvc;
+
+    @Test
+    void testAccessWithoutAuth() throws Exception {
+        mvc.perform(get("/api/users/1"))
+            .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @WithMockUser(username = "user", roles = {"USER"})
+    void testAccessWithUserRole() throws Exception {
+        mvc.perform(get("/api/users/1"))
+            .andExpect(status().isOk());
+    }
+
+    @Test
+    @WithMockUser(username = "admin", roles = {"ADMIN"})
+    void testAccessWithAdminRole() throws Exception {
+        mvc.perform(get("/api/admin/users"))
+            .andExpect(status().isOk());
+    }
+
+    @Test
+    @WithMockUser(username = "user", roles = {"USER"})
+    void testAccessAdminEndpointWithUserRole() throws Exception {
+        mvc.perform(get("/api/admin/users"))
+            .andExpect(status().isForbidden());  // 403 Forbidden
+    }
+}
+```
+
+### 21.3 @WithMockUser 自定义用户属性
+
+```java
+@Test
+@WithMockUser(
+    username = "alice",
+    password = "password",
+    roles = {"USER", "ADMIN"},
+    authorities = {"READ", "WRITE", "DELETE"}
+)
+void testCustomUser() {
+    Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+    assertThat(auth.getName()).isEqualTo("alice");
+    assertThat(auth.getAuthorities())
+        .extracting(GrantedAuthority::getAuthority)
+        .containsExactlyInAnyOrder("ROLE_USER", "ROLE_ADMIN", "READ", "WRITE", "DELETE");
+}
+```
+
+### 21.4 @WithUserDetails 使用真实用户
+
+```java
+@SpringBootTest
+class UserDetailsServiceTest {
+
+    @Autowired
+    private UserDetailsService userDetailsService;
+
+    @Test
+    @WithUserDetails("alice")  // 使用数据库中的真实用户
+    void testWithRealUser() {
+        UserDetails user = userDetailsService.loadUserByUsername("alice");
+        assertThat(user.getUsername()).isEqualTo("alice");
+    }
+}
+```
+
+### 21.5 自定义 @WithSecurityContext
+
+```java
+// 定义自定义注解
+@Retention(RetentionPolicy.RUNTIME)
+@WithSecurityContext(factory = WithMockCustomUser.SecurityContextFactory.class)
+public @interface WithMockCustomUser {
+    String username() default "testuser";
+    String role() default "USER";
+}
+
+// 实现 SecurityContextFactory
+public class WithMockCustomUser.SecurityContextFactory
+        implements WithSecurityContextFactory<WithMockCustomUser> {
+
+    @Override
+    public SecurityContext createSecurityContext(WithMockCustomUser annotation) {
+        SecurityContext context = SecurityContextHolder.createEmptyContext();
+        UserDetails user = User.builder()
+            .username(annotation.username())
+            .password("{noop}password")
+            .roles(annotation.role())
+            .build();
+        Authentication auth = new UsernamePasswordAuthenticationToken(
+            user, null, user.getAuthorities()
+        );
+        context.setAuthentication(auth);
+        return context;
+    }
+}
+
+// 使用自定义注解
+class ProductControllerTest {
+
+    @Test
+    @WithMockCustomUser(username = "merchant", role = "MERCHANT")
+    void testMerchantAccess() {
+        // 测试商家权限
+    }
+}
+```
+
+### 21.6 测试方法级安全 @PreAuthorize
+
+```java
+@Service
+public class ProductService {
+
+    @PreAuthorize("hasRole('ADMIN') or #product.owner == authentication.principal.username")
+    public void updateProduct(Product product) {
+        // 更新产品
+    }
+
+    @PreAuthorize("hasAuthority('WRITE')")
+    public Product createProduct(Product product) {
+        // 创建产品
+        return product;
+    }
+}
+
+@SpringBootTest
+class ProductServiceSecurityTest {
+
+    @Autowired
+    private ProductService productService;
+
+    @Test
+    @WithMockUser(roles = "ADMIN")
+    void testAdminCanUpdateAnyProduct() {
+        Product product = new Product();
+        product.setOwner("other_user");
+        // Admin 可以更新任何产品
+        assertThatCode(() -> productService.updateProduct(product))
+            .doesNotThrowAnyException();
+    }
+
+    @Test
+    @WithMockUser(username = "alice")
+    void testOwnerCanUpdateOwnProduct() {
+        Product product = new Product();
+        product.setOwner("alice");
+        // 所有者可以更新自己的产品
+        assertThatCode(() -> productService.updateProduct(product))
+            .doesNotThrowAnyException();
+    }
+
+    @Test
+    @WithMockUser(username = "alice")
+    void testCannotUpdateOthersProduct() {
+        Product product = new Product();
+        product.setOwner("bob");
+        // 非所有者不能更新产品
+        assertThatThrownBy(() -> productService.updateProduct(product))
+            .isInstanceOf(AccessDeniedException.class);
+    }
+}
+```
+
+### 21.7 CSRF 防护测试
+
+```java
+@SpringBootTest
+@AutoConfigureMockMvc
+class CsrfTest {
+
+    @Autowired
+    private MockMvc mvc;
+
+    @Test
+    void testPostWithoutCsrfToken() throws Exception {
+        mvc.perform(post("/api/users")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"name\":\"Alice\"}"))
+            .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void testPostWithCsrfToken() throws Exception {
+        mvc.perform(post("/api/users")
+                .with(csrf())  // 添加 CSRF Token
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"name\":\"Alice\"}"))
+            .andExpect(status().isOk());
+    }
+}
+```
+
+### 21.8 Security 测试常用注解
+
+| 注解 | 说明 |
+|------|------|
+| `@WithMockUser` | 模拟认证用户（内存用户） |
+| `@WithUserDetails` | 使用真实 UserDetailsService 用户 |
+| `@WithSecurityContext` | 自定义安全上下文 |
+| `csrf()` | 添加 CSRF Token |
+| `@TestExpectsDuplication` | 测试重复提交 |
+| `@TestInOrder` | 测试执行顺序 |
+
+---
+
+## 二十三、测试数据构建
+
+测试中需要大量测试数据，使用构建者模式和数据工厂可以大大简化测试代码。
+
+### 23.1 Lombok @Builder 简化构建
+
+```java
+// 被测试类使用 @Builder
+@Entity
+@Builder
+public class Order {
+    private Long id;
+    private String orderNo;
+    private Long userId;
+    private BigDecimal totalAmount;
+    private OrderStatus status;
+    private LocalDateTime createTime;
+}
+
+// 测试中使用
+@Test
+void testOrderCreation() {
+    Order order = Order.builder()
+        .orderNo("ORD-123456")
+        .userId(1001L)
+        .totalAmount(BigDecimal.valueOf(299.99))
+        .status(OrderStatus.PENDING)
+        .build();
+
+    orderService.createOrder(order);
+
+    assertThat(order.getId()).isNotNull();
+}
+```
+
+### 23.2 测试数据构建器封装
+
+```java
+// 集中管理测试数据构建
+public class TestDataBuilder {
+
+    public static Order buildOrder() {
+        return Order.builder()
+            .orderNo("ORD-" + UUID.randomUUID().toString().substring(0, 8))
+            .userId(1001L)
+            .totalAmount(BigDecimal.valueOf(100))
+            .status(OrderStatus.PENDING)
+            .createTime(LocalDateTime.now())
+            .build();
+    }
+
+    public static Order buildOrder(Long userId, BigDecimal amount) {
+        return Order.builder()
+            .orderNo("ORD-" + UUID.randomUUID().toString().substring(0, 8))
+            .userId(userId)
+            .totalAmount(amount)
+            .status(OrderStatus.PENDING)
+            .build();
+    }
+
+    public static User buildUser() {
+        return User.builder()
+            .username("testuser-" + UUID.randomUUID().toString().substring(0, 6))
+            .email("test@example.com")
+            .age(25)
+            .roles(List.of("USER"))
+            .build();
+    }
+
+    public static Product buildProduct() {
+        return Product.builder()
+            .name("Test Product")
+            .price(BigDecimal.valueOf(99.99))
+            .stock(100)
+            .category("Test Category")
+            .status(ProductStatus.ACTIVE)
+            .build();
+    }
+}
+
+// 测试中使用
+@Test
+void testOrderWithBuilder() {
+    Order order = TestDataBuilder.buildOrder(2001L, BigDecimal.valueOf(500));
+
+    orderService.createOrder(order);
+
+    assertThat(order.getUserId()).isEqualTo(2001L);
+    assertThat(order.getTotalAmount()).isEqualByComparingTo(BigDecimal.valueOf(500));
+}
+```
+
+### 22.3 Faker 生成随机测试数据
+
+```xml
+<dependency>
+    <groupId>com.github.javafaker</groupId>
+    <artifactId>javafaker</artifactId>
+    <version>1.0.2</version>
+    <scope>test</scope>
+</dependency>
+```
+
+```java
+class FakerDataTest {
+
+    private Faker faker = new Faker();
+
+    @Test
+    void testRandomUser() {
+        User user = User.builder()
+            .username(faker.name().username())
+            .email(faker.internet().emailAddress())
+            .phone(faker.phoneNumber().cellPhone())
+            .address(faker.address().fullAddress())
+            .build();
+
+        assertThat(user.getUsername()).isNotEmpty();
+        assertThat(user.getEmail()).contains("@");
+    }
+
+    @Test
+    void testRandomOrder() {
+        Order order = Order.builder()
+            .orderNo("ORD-" + faker.number().randomNumber(8, false))
+            .userId(faker.number().randomNumber(6, false))
+            .totalAmount(BigDecimal.valueOf(faker.number().randomDouble(2, 10, 1000)))
+            .remark(faker.lorem().sentence())
+            .build();
+
+        assertThat(order.getOrderNo()).startsWith("ORD-");
+    }
+
+    @Test
+    void testBulkInsert() {
+        List<User> users = IntStream.range(0, 100)
+            .mapToObj(i -> User.builder()
+                .username(faker.name().username() + i)
+                .email(faker.internet().emailAddress())
+                .age(faker.number().numberBetween(18, 80))
+                .build())
+            .collect(Collectors.toList());
+
+        userRepository.saveAll(users);
+
+        assertThat(userRepository.count()).isGreaterThanOrEqualTo(100);
+    }
+}
+```
+
+### 22.4 Fixture Monkey（推荐）
+
+**Fixture Monkey** 是韩国 NARU 公司开发的测试数据生成库，比 Faker 更强大，支持 Java 主流库的直接生成。
+
+```xml
+<dependency>
+    <groupId>com.navercorp.fixturemonkey</groupId>
+    <artifactId>fixture-monkey</artifactId>
+    <version>0.4.14</version>
+    <scope>test</scope>
+</dependency>
+```
+
+```java
+import com.navercorp.fixturemonkey.FixtureMonkey;
+import com.navercorp.fixturemonkey.api.introspector.FieldReflectionIntrospector;
+
+class FixtureMonkeyTest {
+
+    FixtureMonkey fixture = FixtureMonkey.builder()
+        .objectIntrospector(FieldReflectionIntrospector.INSTANCE)
+        .build();
+
+    @Test
+    void testGenerateSimpleObject() {
+        User user = fixture.giveMeOne(User.class);
+
+        assertThat(user.getUsername()).isNotNull();
+        assertThat(user.getEmail()).isNotNull();
+    }
+
+    @Test
+    void testGenerateList() {
+        List<User> users = fixture.giveMe(User.class, 10);
+
+        assertThat(users).hasSize(10);
+        assertThat(users).allMatch(u -> u.getUsername() != null);
+    }
+
+    @Test
+    void testCustomizeFields() {
+        User user = fixture.giveMeBuilder(User.class)
+            .set("username", "fixed_user")
+            .set("email", "fixed@example.com")
+            .set("age", 25)
+            .build();
+
+        assertThat(user.getUsername()).isEqualTo("fixed_user");
+        assertThat(user.getEmail()).isEqualTo("fixed@example.com");
+        assertThat(user.getAge()).isEqualTo(25);
+    }
+
+    @Test
+    void testWithNotNull() {
+        // 生成非空对象（所有字段都有值）
+        User user = fixture.giveMeBuilder(User.class)
+            .notNull(User.class)
+            .build();
+
+        assertThat(user.getUsername()).isNotNull();
+        assertThat(user.getEmail()).isNotNull();
+        assertThat(user.getAge()).isNotZero();
+    }
+
+    @Test
+    void testWithPostCondition() {
+        // 生成后过滤
+        User user = fixture.giveMeBuilder(User.class)
+            .set("age", 25)
+            .sample(
+                it -> {
+                    if (it.getAge() < 18) {
+                        it.setAge(18);
+                    }
+                    return it;
+                }
+            );
+
+        assertThat(user.getAge()).isGreaterThanOrEqualTo(18);
+    }
+}
+```
+
+### 22.5 测试数据构建策略对比
+
+| 方式 | 优点 | 缺点 | 适用场景 |
+|------|------|------|----------|
+| `@Builder` | 简单、内联 | 需要在实体类添加注解 | 大部分场景 |
+| 封装 Builder | 复用、可定制 | 需要维护额外类 | 复杂测试数据 |
+| Faker | 真实感、随机 | 生成速度慢 | 压力测试 |
+| Fixture Monkey | 强大、自动 | 需要额外依赖 | 大量测试数据 |
+
+## 二十四、Sentinel 熔断限流测试
+
+Sentinel 是阿里开源的流量控制、熔断降级组件，广泛应用于微服务架构中。Spring Cloud Alibaba 提供了与 Sentinel 的集成，测试时需要模拟流量控制、熔断降级等场景。
+
+### 24.1 Maven 依赖
+
+```xml
+<dependency>
+    <groupId>org.springframework.cloud</groupId>
+    <artifactId>spring-cloud-starter-alibaba-sentinel</artifactId>
+</dependency>
+
+<!-- Spring Boot Test 已包含 -->
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-test</artifactId>
+    <scope>test</scope>
+</dependency>
+
+<!-- Sentinel 测试支持 -->
+<dependency>
+    <groupId>com.alibaba.csp</groupId>
+    <artifactId>sentinel-core</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+### 24.2 基本概念回顾
+
+| 概念 | 说明 |
+|------|------|
+| **流控规则 (FlowRule)** | 限制QPS或并发线程数 |
+| **降级规则 (DegradeRule)** | 熔断策略（响应时间、异常比例、异常数） |
+| **热点规则 (ParamFlowRule)** | 热点参数限流 |
+| **系统规则 (SystemRule)** | 系统负载、CPU 等限流 |
+
+### 24.3 单元测试：使用 @MockBean 模拟 Sentinel
+
+**被测试服务**：
+
+```java
+@Service
+public class ProductService {
+
+    @Autowired
+    private ProductMapper productMapper;
+
+    @SentinelResource(value = "getProduct",
+        fallback = "getProductFallback",
+        blockHandler = "getProductBlockHandler")
+    public ProductDTO getProduct(Long id) {
+        Product product = productMapper.selectById(id);
+        if (product == null) {
+            throw new ProductNotFoundException(id);
+        }
+        return convertToDTO(product);
+    }
+
+    // Fallback 方法
+    public ProductDTO getProductFallback(Long id, Throwable throwable) {
+        return ProductDTO.builder()
+            .id(id)
+            .name("Fallback Product")
+            .price(BigDecimal.ZERO)
+            .remark("Service unavailable: " + throwable.getMessage())
+            .build();
+    }
+
+    // BlockHandler 方法
+    public ProductDTO getProductBlockHandler(Long id, BlockException e) {
+        throw new FlowException("Request blocked: " + e.getMessage());
+    }
+}
+```
+
+**单元测试**：
+
+```java
+@SpringBootTest
+class ProductServiceSentinelTest {
+
+    @MockBean
+    private ProductMapper productMapper;
+
+    @Autowired
+    private ProductService productService;
+
+    @Test
+    @DisplayName("正常调用应返回商品信息")
+    void testNormalCall() {
+        Product product = Product.builder()
+            .id(1L)
+            .name("iPhone 15")
+            .price(BigDecimal.valueOf(8999))
+            .stock(100)
+            .build();
+
+        when(productMapper.selectById(1L)).thenReturn(product);
+
+        ProductDTO result = productService.getProduct(1L);
+
+        assertThat(result.getName()).isEqualTo("iPhone 15");
+        assertThat(result.getPrice()).isEqualByComparingTo(BigDecimal.valueOf(8999));
+    }
+
+    @Test
+    @DisplayName("商品不存在时应调用 fallback")
+    void testFallback() {
+        when(productMapper.selectById(999L)).thenReturn(null);
+
+        ProductDTO result = productService.getProduct(999L);
+
+        assertThat(result.getName()).isEqualTo("Fallback Product");
+        assertThat(result.getPrice()).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(result.getRemark()).contains("ProductNotFoundException");
+    }
+}
+```
+
+### 23.4 集成测试：配置 Sentinel 规则
+
+**测试配置**：
+
+```yaml
+# application-integration-test.yml
+spring:
+  cloud:
+    sentinel:
+      enabled: true
+      transport:
+        port: 8719
+      datasource:
+        ds:
+          file:
+            file: classpath: sentinel-rules.json
+            rule-type: flow
+```
+
+**Sentinel 规则配置**：
+
+```json
+[
+  {
+    "resource": "getProduct",
+    "limitApp": "default",
+    "grade": 1,
+    "count": 10,
+    "strategy": 0,
+    "controlBehavior": 0,
+    "clusterMode": false
+  }
+]
+```
+
+**集成测试**：
+
+```java
+@SpringBootTest
+@ActiveProfiles("integration-test")
+class ProductServiceSentinelIntegrationTest {
+
+    @Autowired
+    private ProductService productService;
+
+    @Test
+    @DisplayName("超过限流阈值应被拒绝")
+    void testFlowControl() {
+        int totalRequests = 100;
+        AtomicInteger blockedCount = new AtomicInteger(0);
+        AtomicInteger successCount = new AtomicInteger(0);
+
+        for (int i = 0; i < totalRequests; i++) {
+            try {
+                productService.getProduct(1L);
+                successCount.incrementAndGet();
+            } catch (BlockException e) {
+                blockedCount.incrementAndGet();
+            }
+        }
+
+        assertThat(successCount.get()).isLessThan(totalRequests);
+        assertThat(blockedCount.get()).isGreaterThan(0);
+    }
+}
+```
+
+### 23.5 熔断降级测试
+
+```java
+@TestConfiguration
+public class SentinelDegradeConfig {
+
+    @Bean
+    public InitFunc sentinelDegradeInit() {
+        return chain -> {
+            DegradeRuleManager.loadRules(List.of(
+                new DegradeRule("getProduct")
+                    .setGrade(CircuitBreakerStrategy.ERROR_RATE.getType())
+                    .setCount(0.5)
+                    .setMinRequestAmount(5)
+                    .setStatIntervalMs(10000)
+                    .setRecoveryTimeoutMs(30000)
+            ));
+        };
+    }
+}
+
+@SpringBootTest
+@Import(SentinelDegradeConfig.class)
+class SentinelCircuitBreakerTest {
+
+    @MockBean
+    private ProductMapper productMapper;
+
+    @Autowired
+    private ProductService productService;
+
+    @Test
+    @DisplayName("异常比例超过阈值应触发熔断")
+    void testCircuitBreakerOpens() {
+        when(productMapper.selectById(any()))
+            .thenThrow(new RuntimeException("Database error"));
+
+        AtomicInteger fallbackCount = new AtomicInteger(0);
+
+        for (int i = 0; i < 10; i++) {
+            try {
+                ProductDTO result = productService.getProduct(1L);
+                if (result.getName().equals("Fallback Product")) {
+                    fallbackCount.incrementAndGet();
+                }
+            } catch (BlockException e) { }
+        }
+
+        assertThat(fallbackCount.get()).isGreaterThan(0);
+    }
+}
+```
+
+### 23.6 Sentinel + Feign 熔断测试
+
+```java
+@FeignClient(name = "product-service",
+    fallback = ProductFeignClientFallback.class)
+public interface ProductFeignClient {
+
+    @GetMapping("/api/products/{id}")
+    ProductDTO getProduct(@PathVariable("id") Long id);
+}
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class FeignSentinelTest {
+
+    @MockBean
+    private ProductFeignClient productFeignClient;
+
+    @Test
+    @DisplayName("Feign 调用失败应触发降级")
+    void testFeignFallback() {
+        when(productFeignClient.getProduct(1L))
+            .thenThrow(new FeignException.InternalServerError("Service unavailable"));
+
+        ProductDTO result = productFeignClient.getProduct(1L);
+
+        assertThat(result.getName()).isEqualTo("Fallback Product");
+    }
+}
+```
+
+### 23.7 Sentinel 测试常用技巧
+
+#### 清理 Sentinel 规则
+
+```java
+@AfterEach
+void clearSentinelRules() {
+    FlowRuleManager.loadRules(Collections.emptyList());
+    DegradeRuleManager.loadRules(Collections.emptyList());
+}
+```
+
+#### 手动触发熔断
+
+```java
+@Test
+void testManualCircuitBreaker() {
+    CircuitBreaker breaker = circuitBreakerRegistry.circuitBreaker("test");
+    breaker.open();
+
+    assertThat(breaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
+}
+```
+
+### 23.8 Sentinel 测试策略对比
+
+| 策略 | 适用场景 | 优点 | 缺点 |
+|------|---------|------|------|
+| **@MockBean** | 单元测试 | 简单、快速 | 不测试真实熔断逻辑 |
+| **规则文件配置** | 集成测试 | 接近生产配置 | 需要启动真实环境 |
+| **MockWebServer** | 下游服务模拟 | 真实 HTTP 交互 | 配置复杂 |
+
+---
+
+## 二十五、Feign 客户端测试
+
+在微服务架构中，服务间通过 Feign 客户端调用。测试 Feign 客户端需要拦截请求或使用 Mock 服务器。
+
+### 25.1 Maven 依赖
+
+```xml
+<dependency>
+    <groupId>org.springframework.cloud</groupId>
+    <artifactId>spring-cloud-starter-openfeign</artifactId>
+</dependency>
+
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-test</artifactId>
+    <scope>test</scope>
+</dependency>
+```
+
+### 25.2 定义 Feign 客户端
+
+```java
+@FeignClient(name = "product-service", url = "${product.service.url}")
+public interface ProductFeignClient {
+
+    @GetMapping("/api/products/{id}")
+    ProductDTO getProduct(@PathVariable("id") Long id);
+
+    @PostMapping("/api/products")
+    ProductDTO createProduct(@RequestBody ProductRequest request);
+
+    @GetMapping("/api/products")
+    List<ProductDTO> listProducts(@RequestParam("category") String category);
+}
+```
+
+### 25.3 使用 @MockBean 测试
+
+```java
+@SpringBootTest
+@AutoConfigureMockMvc
+class ProductFeignClientTest {
+
+    @MockBean
+    private ProductFeignClient productFeignClient;
+
+    @Autowired
+    private OrderService orderService;
+
+    @Test
+    void testCreateOrderWithFeignCall() {
+        // Mock Feign 客户端返回
+        ProductDTO mockProduct = ProductDTO.builder()
+            .id(1L)
+            .name("iPhone 15")
+            .price(BigDecimal.valueOf(8999))
+            .stock(100)
+            .build();
+
+        when(productFeignClient.getProduct(1L)).thenReturn(mockProduct);
+
+        // 测试使用 Feign 客户端的服务
+        Order order = orderService.createOrderWithProduct(1L, 2);
+
+        assertThat(order.getProductName()).isEqualTo("iPhone 15");
+        assertThat(order.getTotalAmount())
+            .isEqualByComparingTo(BigDecimal.valueOf(17998));
+
+        verify(productFeignClient, times(1)).getProduct(1L);
+    }
+
+    @Test
+    void testFeignClientException() {
+        when(productFeignClient.getProduct(999L))
+            .thenThrow(new FeignException.NotFound("Product not found"));
+
+        assertThatThrownBy(() -> orderService.createOrderWithProduct(999L, 1))
+            .isInstanceOf(ProductNotFoundException.class);
+    }
+}
+```
+
+### 23.4 使用 MockWebServer（真实 HTTP 请求）
+
+```java
+@SpringBootTest
+class ProductFeignClientMockServerTest {
+
+    @Rule
+    public MockWebServer mockWebServer = new MockWebServer();
+
+    private ObjectMapper objectMapper = new ObjectMapper();
+
+    @Test
+    void testWithMockWebServer() throws Exception {
+        // 启动 Mock 服务器并设置预期响应
+        mockWebServer.enqueue(new MockResponse()
+            .setResponseCode(200)
+            .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON)
+            .setBody(objectMapper.writeValueAsString(
+                ProductDTO.builder()
+                    .id(1L)
+                    .name("Mock Product")
+                    .price(BigDecimal.valueOf(99.99))
+                    .build()
+            ))
+        );
+
+        // 动态获取 Mock 服务器 URL
+        String baseUrl = mockWebServer.url("/").toString();
+
+        // 测试
+        ProductFeignClient client = Feign.builder()
+            .client(new OkHttpClient())
+            .target(ProductFeignClient.class, baseUrl);
+
+        ProductDTO product = client.getProduct(1L);
+
+        assertThat(product.getName()).isEqualTo("Mock Product");
+
+        // 验证请求
+        RecordedRequest request = mockWebServer.takeRequest();
+        assertThat(request.getPath()).isEqualTo("/api/products/1");
+    }
+}
+```
+
+### 23.5 Feign 降级测试
+
+```java
+// 定义降级类
+@Component
+public class ProductFeignClientFallback implements ProductFeignClient {
+
+    @Override
+    public ProductDTO getProduct(Long id) {
+        return ProductDTO.builder()
+            .id(id)
+            .name("Fallback Product")
+            .price(BigDecimal.ZERO)
+            .build();
+    }
+
+    @Override
+    public ProductDTO createProduct(ProductRequest request) {
+        return null;
+    }
+
+    @Override
+    public List<ProductDTO> listProducts(String category) {
+        return Collections.emptyList();
+    }
+}
+
+@SpringBootTest
+class ProductFeignClientFallbackTest {
+
+    @Autowired
+    private ProductFeignClient productFeignClient;
+
+    @MockBean
+    private ProductFeignClientFallback productFeignClientFallback;
+
+    @Test
+    void testFallback() {
+        // 模拟 Feign 调用失败，触发降级
+        when(productFeignClient.getProduct(1L))
+            .thenThrow(new RuntimeException("Connection failed"));
+
+        ProductDTO result = productFeignClient.getProduct(1L);
+
+        // 验证降级逻辑被调用
+        verify(productFeignClientFallback, times(1)).getProduct(1L);
+        assertThat(result.getName()).isEqualTo("Fallback Product");
+    }
+}
+```
+
+---
+
+## 二十六、WebTestClient 响应式测试
+
+WebTestClient 是 Spring WebFlux 提供的响应式 Web 测试客户端，也可以用于测试 Spring MVC。
+
+### 26.1 Maven 依赖
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-webflux</artifactId>
+</dependency>
+
+<!-- Spring MVC 测试也可以使用 WebTestClient -->
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-test</artifactId>
+</dependency>
+```
+
+### 26.2 Spring MVC WebTestClient 测试
+
+```java
+@SpringBootTest
+@AutoConfigureWebTestClient
+class UserControllerWebTestClientTest {
+
+    @Autowired
+    private WebTestClient webTestClient;
+
+    @MockBean
+    private UserService userService;
+
+    @Test
+    void testGetUser() {
+        User user = User.builder()
+            .id(1L)
+            .name("Alice")
+            .email("alice@example.com")
+            .build();
+
+        when(userService.getUserById(1L)).thenReturn(user);
+
+        webTestClient.get().uri("/api/users/1")
+            .exchange()
+            .expectStatus().isOk()
+            .expectBody(User.class)
+            .value(u -> {
+                assertThat(u.getName()).isEqualTo("Alice");
+                assertThat(u.getEmail()).isEqualTo("alice@example.com");
+            });
+    }
+
+    @Test
+    void testCreateUser() {
+        when(userService.createUser(any())).thenReturn(1L);
+
+        webTestClient.post().uri("/api/users")
+            .bodyValue(UserRequest.builder()
+                .name("Bob")
+                .email("bob@example.com")
+                .build())
+            .exchange()
+            .expectStatus().isCreated()
+            .expectHeader().exists(HttpHeaders.LOCATION);
+    }
+
+    @Test
+    void testValidationError() {
+        webTestClient.post().uri("/api/users")
+            .bodyValue(UserRequest.builder()
+                .name("")  // 无效名称
+                .email("invalid-email")  // 无效邮箱
+                .build())
+            .exchange()
+            .expectStatus().isBadRequest()
+            .expectBody()
+            .jsonPath("$.errors").exists();
+    }
+}
+```
+
+### 24.3 WebFlux 响应式测试
+
+```java
+@SpringBootTest
+@AutoConfigureWebFlux
+class ReactiveUserControllerTest {
+
+    @Autowired
+    private WebTestClient webTestClient;
+
+    @MockBean
+    private ReactiveUserService userService;
+
+    @Test
+    void testGetUserReactive() {
+        Mono<User> userMono = Mono.just(User.builder()
+            .id(1L)
+            .name("Alice")
+            .email("alice@example.com")
+            .build());
+
+        when(userService.getUserById(1L)).thenReturn(userMono);
+
+        webTestClient.get().uri("/api/users/{id}", 1)
+            .exchange()
+            .expectStatus().isOk()
+            .expectBody(User.class)
+            .value(user -> assertThat(user.getName()).isEqualTo("Alice"));
+    }
+
+    @Test
+    void testListUsersReactive() {
+        Flux<User> userFlux = Flux.just(
+            User.builder().id(1L).name("Alice").build(),
+            User.builder().id(2L).name("Bob").build()
+        );
+
+        when(userService.listUsers()).thenReturn(userFlux);
+
+        webTestClient.get().uri("/api/users")
+            .exchange()
+            .expectStatus().isOk()
+            .expectBodyList(User.class)
+            .hasSize(2);
+    }
+}
+```
+
+### 24.4 WebTestClient 常用方法
+
+```java
+// HTTP 方法
+webTestClient.get().uri("/api/users")
+webTestClient.post().uri("/api/users")
+webTestClient.put().uri("/api/users/{id}", 1)
+webTestClient.delete().uri("/api/users/{id}", 1)
+
+// 断言方法
+.expectStatus().isOk()
+.expectStatus().isCreated()
+.expectStatus().isBadRequest()
+.expectStatus().isNotFound()
+.expectHeader().exists(HttpHeaders.LOCATION)
+.expectHeader().value(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON)
+.expectBody(User.class)
+.expectBodyList(User.class)
+.expectBody().isEmpty()
+.jsonPath("$.name").isEqualTo("Alice")
+
+// 体操作
+.contentType(MediaType.APPLICATION_JSON)
+.bodyValue(request)
+.accept(MediaType.APPLICATION_JSON)
+```
+
+---
+
+## 二十七、@Sql 脚本测试
+
+Spring Test 支持通过 `@Sql` 注解在测试方法执行前后运行 SQL 脚本，方便测试数据准备和清理。
+
+### 27.1 基本用法
+
+```java
+@SpringBootTest
+@AutoConfigureMockMvc
+class OrderControllerSqlTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Test
+    @Sql(statements = {
+        "INSERT INTO product (id, name, price, stock) VALUES (1, 'iPhone', 8999, 100)",
+        "INSERT INTO product (id, name, price, stock) VALUES (2, 'MacBook', 14999, 50)"
+    })
+    void testGetProduct() throws Exception {
+        mockMvc.perform(get("/api/products/1"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.name").value("iPhone"));
+    }
+
+    @Test
+    @Sql(statements = {
+        "INSERT INTO product (id, name, price, stock) VALUES (3, 'iPad', 5999, 200)"
+    })
+    @Sql(statements = "DELETE FROM product WHERE id = 3", executionPhase = AFTER_TEST_METHOD)
+    void testCreateOrder() throws Exception {
+        // 测试后自动清理
+    }
+}
+```
+
+### 27.2 使用外部 SQL 文件
+
+```java
+@SpringBootTest
+@Sql("/sql/test-data.sql")  // src/test/resources/sql/test-data.sql
+class ProductMapperSqlTest {
+
+    @Autowired
+    private ProductMapper productMapper;
+
+    @Test
+    void testSelectAll() {
+        List<Product> products = productMapper.selectList(null);
+        assertThat(products).hasSizeGreaterThan(0);
+    }
+}
+```
+
+```sql
+-- src/test/resources/sql/test-data.sql
+INSERT INTO product (id, name, price, stock, category, status) VALUES
+(1, 'iPhone 15', 8999.00, 100, '手机', 1),
+(2, 'MacBook Pro', 14999.00, 50, '电脑', 1),
+(3, 'iPad Air', 5999.00, 200, '平板', 1);
+```
+
+### 25.3 @SqlConfig 配置
+
+```java
+@Test
+@Sql(
+    scripts = "/sql/test-data.sql",
+    config = @SqlConfig(
+        dataSource = "dataSource",           // 指定数据源
+        transactionManager = "transactionManager",  // 指定事务管理器
+        encoding = "utf-8",                   // 编码
+        separator = ";",                      // SQL 分隔符
+        commentPrefix = "--",                 // 注释前缀
+        errorMode = ERROR_MODE.CONTINUE_ON_ERROR  // 错误模式
+    )
+)
+void testWithSqlConfig() {
+    // 测试
+}
+```
+
+### 25.4 多个脚本和执行阶段
+
+```java
+@Test
+@SqlGroup({
+    @Sql(
+        scripts = "/sql/schema.sql",
+        executionPhase = BEFORE_TEST_METHOD
+    ),
+    @Sql(
+        scripts = "/sql/test-data.sql",
+        executionPhase = BEFORE_TEST_METHOD
+    ),
+    @Sql(
+        scripts = "/sql/cleanup.sql",
+        executionPhase = AFTER_TEST_METHOD
+    )
+})
+void testOrderFlow() {
+    // 测试订单流程
+}
+```
+
+### 25.5 与 @Transactional 结合
+
+```java
+@SpringBootTest
+@Transactional  // 测试结束后自动回滚
+@Sql("/sql/test-data.sql")
+class OrderServiceTransactionTest {
+
+    @Autowired
+    private OrderService orderService;
+
+    @Test
+    void testOrderCreation() {
+        // 创建订单 - 测试结束后自动回滚
+        Order order = orderService.createOrder(createRequest());
+
+        assertThat(order.getId()).isNotNull();
+        assertThat(order.getOrderNo()).isNotEmpty();
+    }
+
+    // 即使没有 @Sql 的清理，@Transactional 也会回滚数据
+}
+```
+
+---
+
+## 二十八、多数据源测试
+
+在动态数据源场景下（如使用 `dynamic-datasource-spring-boot-starter`），测试需要配置多个数据源并确保数据隔离。
+
+### 28.1 多数据源配置
+
+使用 H2 内存数据库配置多个独立的数据源：
+
+```yaml
+# application-test.yml
+spring:
+  datasource:
+    dynamic:
+      primary: master
+      strict: false
+      datasource:
+        master:
+          driver-class-name: org.h2.Driver
+          url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;MODE=MySQL
+          username: sa
+          password:
+        slave:
+          driver-class-name: org.h2.Driver
+          url: jdbc:h2:mem:slavedb;DB_CLOSE_DELAY=-1;MODE=MySQL
+          username: sa
+          password:
+```
+
+**关键配置说明**：
+- `DB_CLOSE_DELAY=-1`：确保所有连接共享同一个内存数据库实例（详见二十九节）
+- `MODE=MySQL`：H2 兼容 MySQL 语法
+- 每个数据源使用**不同的数据库名称**（`testdb` vs `slavedb`），确保数据隔离
+
+### 28.2 SQL 脚本目录结构
+
+推荐按数据源名称组织 SQL 脚本：
+
+```
+src/test/resources/
+├── sql/
+│   ├── master/
+│   │   ├── schema.sql    -- 主库表结构（DROP + CREATE）
+│   │   └── data.sql      -- 主库测试数据
+│   └── slave/
+│       ├── schema.sql    -- 从库表结构
+│       └── data.sql      -- 从库测试数据
+```
+
+### 28.3 自动初始化配置类
+
+实现 `InitializingBean`，在 Spring 容器启动后自动初始化所有数据源：
+
+```java
+@Component
+public class MultiDataSourceTestInitializer implements InitializingBean {
+
+    private final DataSource dataSource;
+    private final PathMatchingResourcePatternResolver resolver = 
+        new PathMatchingResourcePatternResolver();
+    private boolean initialized = false;
+
+    public MultiDataSourceTestInitializer(DataSource dataSource) {
+        this.dataSource = dataSource;
+    }
+
+    @Override
+    public void afterPropertiesSet() {
+        initAll();
+    }
+
+    /**
+     * 初始化所有数据源（只执行一次）
+     */
+    public void initAll() {
+        if (initialized) {
+            return;
+        }
+
+        if (dataSource instanceof DynamicRoutingDataSource) {
+            DynamicRoutingDataSource dynamicDataSource = 
+                (DynamicRoutingDataSource) dataSource;
+            dynamicDataSource.getDataSources()
+                .forEach((dsName, ds) -> initDataSource(dsName, ds));
+            initialized = true;
+        }
+    }
+
+    /**
+     * 重新初始化（用于测试隔离）
+     */
+    public void reinitialize() {
+        initialized = false;
+        initAll();
+    }
+
+    private void initDataSource(String dsName, DataSource ds) {
+        try (Connection conn = ds.getConnection()) {
+            String baseLocation = "classpath:sql/" + dsName + "/";
+
+            ResourceDatabasePopulator populator = new ResourceDatabasePopulator();
+            populator.setContinueOnError(true);
+            populator.setIgnoreFailedDrops(true);
+
+            // 自动加载 schema.sql 和 data.sql
+            try {
+                var schemaResources = resolver.getResources(baseLocation + "schema.sql");
+                if (schemaResources.length > 0) {
+                    populator.addScripts(schemaResources);
+                }
+            } catch (Exception ignored) {}
+
+            try {
+                var dataResources = resolver.getResources(baseLocation + "data.sql");
+                if (dataResources.length > 0) {
+                    populator.addScripts(dataResources);
+                }
+            } catch (Exception ignored) {}
+
+            populator.populate(conn);
+        } catch (SQLException e) {
+            throw new RuntimeException("初始化数据源 " + dsName + " 失败", e);
+        }
+    }
+}
+```
+
+### 28.4 测试类使用
+
+```java
+@SpringBootTest
+@ActiveProfiles("test")
+class MultiDataSourceMapperTest {
+
+    @Autowired
+    private ProductMapper productMapper;
+
+    @Autowired
+    private MultiDataSourceTestInitializer dataInitializer;
+
+    @BeforeEach
+    void setUp() {
+        dataInitializer.reinitialize(); // 每个测试前重新初始化，确保隔离
+    }
+
+    @Test
+    @DisplayName("多数据源数据隔离测试")
+    void testMultiDataSourceIsolation() {
+        // 验证主库数据
+        DynamicDataSourceContextHolder.push("master");
+        List<Product> masterProducts;
+        try {
+            masterProducts = productMapper.selectList(null);
+        } finally {
+            DynamicDataSourceContextHolder.poll();
+        }
+        assertThat(masterProducts).hasSize(4);
+
+        // 验证从库数据
+        DynamicDataSourceContextHolder.push("slave");
+        List<Product> slaveProducts;
+        try {
+            slaveProducts = productMapper.selectList(null);
+        } finally {
+            DynamicDataSourceContextHolder.poll();
+        }
+        assertThat(slaveProducts).hasSize(2);
+    }
+}
+```
+
+### 28.5 执行特定 SQL 脚本
+
+扩展初始化器，支持执行自定义脚本：
+
+```java
+/**
+ * 在指定数据源上执行 SQL 脚本
+ */
+public void executeSqlScript(String dsName, String scriptPath) {
+    log.info("在数据源 [{}] 上执行脚本: {}", dsName, scriptPath);
+
+    DynamicDataSourceContextHolder.push(dsName);
+    try {
+        DataSource ds = ((DynamicRoutingDataSource) dataSource).getDataSource(dsName);
+
+        if (ds == null) {
+            throw new RuntimeException("未找到数据源: " + dsName);
+        }
+
+        try (Connection conn = ds.getConnection()) {
+            ResourceDatabasePopulator populator = new ResourceDatabasePopulator();
+            populator.setContinueOnError(true);
+            populator.setIgnoreFailedDrops(true);
+
+            var resources = resolver.getResources(scriptPath);
+            if (resources.length == 0) {
+                throw new RuntimeException("未找到脚本文件: " + scriptPath);
+            }
+
+            populator.addScripts(resources);
+            populator.populate(conn);
+            log.info("脚本执行完成: {}", scriptPath);
+        }
+    } catch (Exception e) {
+        throw new RuntimeException("执行脚本失败: " + scriptPath, e);
+    } finally {
+        DynamicDataSourceContextHolder.poll();
+    }
+}
+
+/**
+ * 在指定数据源上执行多个 SQL 脚本
+ */
+public void executeSqlScripts(String dsName, String... scriptPaths) {
+    for (String scriptPath : scriptPaths) {
+        executeSqlScript(dsName, scriptPath);
+    }
+}
+
+/**
+ * 在所有数据源上执行指定脚本
+ */
+public void executeSqlScriptOnAllDataSources(String scriptPath) {
+    if (dataSource instanceof DynamicRoutingDataSource) {
+        DynamicRoutingDataSource dynamicDataSource = (DynamicRoutingDataSource) dataSource;
+        dynamicDataSource.getDataSources().keySet().forEach(dsName -> {
+            String resolvedPath = scriptPath.replace("{dsName}", dsName);
+            executeSqlScript(dsName, resolvedPath);
+        });
+    }
+}
+
+/**
+ * 执行任意 SQL 语句
+ */
+public void executeSql(String dsName, String sql) {
+    log.info("在数据源 [{}] 上执行 SQL: {}", dsName, sql);
+
+    DynamicDataSourceContextHolder.push(dsName);
+    try {
+        DataSource ds = ((DynamicRoutingDataSource) dataSource).getDataSource(dsName);
+
+        if (ds == null) {
+            throw new RuntimeException("未找到数据源: " + dsName);
+        }
+
+        try (Connection conn = ds.getConnection()) {
+            try (var stmt = conn.createStatement()) {
+                stmt.execute(sql);
+            }
+            log.info("SQL 执行完成");
+        }
+    } catch (SQLException e) {
+        throw new RuntimeException("执行 SQL 失败: " + sql, e);
+    } finally {
+        DynamicDataSourceContextHolder.poll();
+    }
+}
+```
+
+使用示例：
+
+```java
+@Test
+void testExecuteSpecificScript() {
+    // 执行单个自定义脚本
+    dataInitializer.executeSqlScript("master", "classpath:sql/test_data.sql");
+    
+    // 执行多个脚本
+    dataInitializer.executeSqlScripts("master", 
+        "classpath:sql/master/schema.sql",
+        "classpath:sql/master/data.sql"
+    );
+    
+    // 在所有数据源上执行（自动替换 {dsName}）
+    dataInitializer.executeSqlScriptOnAllDataSources("classpath:sql/{dsName}/clean.sql");
+    
+    // 执行单行 SQL
+    dataInitializer.executeSql("master", "TRUNCATE TABLE product");
+}
+```
+
+### 28.6 初始化时机对比
+
+| 方式 | 执行时机 | 数据共享 | 测试隔离 |
+|------|----------|----------|----------|
+| `InitializingBean.afterPropertiesSet()` | 容器启动时一次 | 所有测试共享 | 较差 |
+| `@BeforeEach + reinitialize()` | 每个测试方法前 | 独立数据 | **优秀** |
+
+**推荐使用 `@BeforeEach + reinitialize()`**，确保测试方法之间完全隔离。
+
+### 28.7 测试特定数据源的事务
+
+```java
+@Test
+void testTransactionOnSpecificDataSource() {
+    DynamicDataSourceContextHolder.push("master");
+    try {
+        Product product = Product.builder()
+            .name("Test Product")
+            .price(BigDecimal.valueOf(999))
+            .build();
+        productMapper.insert(product);
+        
+        // 验证插入成功
+        List<Product> products = productMapper.selectList(null);
+        assertThat(products).hasSize(5); // 4 条初始 + 1 条新插入
+    } finally {
+        DynamicDataSourceContextHolder.poll();
+    }
+}
+```
+
+## 二十九、Allure 测试报告
+
+Allure 是一款轻量级、美观的测试报告框架，支持 JUnit 5。
+
+### 29.1 Maven 依赖和配置
+
+```xml
+<plugin>
+    <groupId>io.qameta.allure</groupId>
+    <artifactId>allure-maven</artifactId>
+    <version>2.12.0</version>
+</plugin>
+
+<dependency>
+    <groupId>io.qameta.allure</groupId>
+    <artifactId>allure-junit5</artifactId>
+    <version>2.12.0</version>
+    <scope>test</scope>
+</dependency>
+```
+
+### 29.2 基础使用
+
+```java
+import io.qameta.allure.*;
+
+@Feature("用户管理")
+class UserServiceAllureTest {
+
+    @Test
+    @Story("创建用户")
+    @Severity(SeverityLevel.CRITICAL)
+    @Description("验证用户创建功能正常工作")
+    void testCreateUser() {
+        // 测试代码
+    }
+
+    @Test
+    @Story("创建用户")
+    @Severity(SeverityLevel.NORMAL)
+    @Link(name = "需求文档", url = "https://wiki.example.com/requirement/123")
+    void testCreateUserWithDuplicateEmail() {
+        // 测试代码
+    }
+}
+```
+
+### 29.3 附件和步骤
+
+```java
+import io.qameta.allureAttachment;
+import io.qameta.allureStep;
+
+@Step("验证用户 {0} 是否存在")
+void verifyUserExists(String username) {
+    // 步骤实现
+}
+
+@Attachment(value = "响应内容", type = "text/json")
+String saveResponse(String response) {
+    return response;
+}
+
+@Test
+void testWithStepsAndAttachments() {
+    // 添加步骤
+    step("准备测试数据");
+    User user = prepareUser();
+
+    step("执行创建操作");
+    Long id = userService.createUser(user);
+
+    step("验证返回结果");
+    assertThat(id).isNotNull();
+
+    // 添加附件
+    saveResponse(objectMapper.writeValueAsString(user));
+}
+```
+
+### 29.4 生成报告
+
+```bash
+# 运行测试
+mvn test
+
+# 生成报告
+mvn allure:serve
+
+# 或者只生成报告文件
+mvn allure:report
+
+# 报告输出到 target/site/allure-maven-plugin
+```
+
+### 29.5 Allure 常用注解
+
+| 注解 | 说明 |
+|------|------|
+| `@Feature` | 功能模块 |
+| `@Story` | 用户故事 |
+| `@Severity` | 严重级别（BLOCKER, CRITICAL, NORMAL, MINOR, TRIVIAL）|
+| `@Step` | 测试步骤 |
+| `@Attachment` | 附件（截图、日志等）|
+| `@Link` | 关联链接 |
+| `@Issue` | 关联缺陷 |
+| `@TmsLink` | 关联测试用例 |
+
+### 29.6 Allure vs 默认 JUnit 报告
+
+| 特性 | Allure | JUnit 默认 |
+|------|--------|-----------|
+| 报告美观度 | ⭐⭐⭐⭐⭐ | ⭐⭐ |
+| 步骤记录 | ✅ | ❌ |
+| 附件支持 | ✅ | ❌ |
+| 历史趋势 | ✅ | ❌ |
+| 缺陷关联 | ✅ | ❌ |
+| 配置复杂度 | 中等 | 简单 |
+
+---
+
+## 三十、H2 内存数据库使用指南
+
+H2 是一款轻量级的 Java 内存数据库，非常适合单元测试使用。理解 H2 的连接机制对于编写可靠的测试至关重要。
+
+### 30.1 H2 内存数据库的连接问题
+
+**核心问题**：H2 内存数据库默认是**按连接隔离**的，每个新连接可能创建新的数据库实例。
+
+```
+场景：使用 jdbc:h2:mem:testdb（没有 DB_CLOSE_DELAY=-1）
+
+连接 1 (初始化脚本执行)          连接 2 (MyBatis 查询)           连接 3 (测试验证)
+     │                              │                              │
+     ▼                              ▼                              ▼
+┌─────────┐                    ┌─────────┐                    ┌─────────┐
+│ testdb  │                    │ testdb  │                    │ testdb  │
+│ (数据A) │                    │ (空！)  │                    │ (空！)  │
+└─────────┘                    └─────────┘                    └─────────┘
+   创建并初始化                 新连接，创建了                  新连接，又创建了
+   了自己的数据                  一个新的空数据库                另一个新的空数据库
+```
+
+**结果**：初始化脚本执行了，数据也插入了，但后续的查询连接访问的是另一个空数据库！
+
+### 30.2 解决方案：DB_CLOSE_DELAY=-1
+
+添加 `DB_CLOSE_DELAY=-1` 参数，让所有连接共享同一个数据库实例：
+
+```yaml
+url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;MODE=MySQL
+```
+
+| 参数 | 作用 |
+|------|------|
+| `DB_CLOSE_DELAY=-1` | 最后一个连接关闭后，数据库不关闭，数据保留 |
+| `MODE=MySQL` | H2 兼容 MySQL 语法 |
+
+```
+场景：使用 jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1
+
+连接 1 (初始化脚本执行) ──────────────────────► 连接 2 (MyBatis 查询) ──────────────────────► 连接 3 (测试验证)
+     │                                              │                                              │
+     ▼                                              ▼                                              ▼
+┌─────────┐                                   ┌─────────┐                                   ┌─────────┐
+│ testdb  │ ◄─────────────────────────────────│ testdb  │ ◄───────────────────────────────────│ testdb  │
+│ (数据A) │            共享同一数据库           │ (数据A) │            共享同一数据库            │ (数据A) │
+└─────────┘                                   └─────────┘                                   └─────────┘
+   创建并初始化                                   共享数据                                      共享数据
+```
+
+**所有连接现在共享同一个数据库实例**，数据在所有连接间一致。
+
+### 30.3 H2 常用连接模式
+
+| 模式 | URL 格式 | 特点 | 适用场景 |
+|------|----------|------|----------|
+| **内存模式** | `jdbc:h2:mem:testdb` | 数据库在内存中，默认连接关闭后数据丢失 | 单连接测试 |
+| **内存模式（持久）** | `jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1` | 数据库在内存中，连接关闭后数据保留 | **多连接测试（推荐）** |
+| **文件模式** | `jdbc:h2:file:/data/testdb` | 数据库存储在文件中 | 需要持久化的测试 |
+| **TCP 模式** | `jdbc:h2:tcp://localhost/~/testdb` | 通过 TCP 连接，可远程访问 | 多进程测试 |
+
+### 30.4 H2 兼容模式
+
+H2 支持多种数据库兼容模式，模拟不同数据库的语法：
+
+```yaml
+# MySQL 兼容模式
+url: jdbc:h2:mem:testdb;MODE=MySQL
+
+# PostgreSQL 兼容模式
+url: jdbc:h2:mem:testdb;MODE=PostgreSQL
+
+# Oracle 兼容模式
+url: jdbc:h2:mem:testdb;MODE=Oracle
+
+# SQL Server 兼容模式
+url: jdbc:h2:mem:testdb;MODE=SqlServer
+```
+
+**常用兼容模式对比**：
+
+| 兼容模式 | 支持的特性 | 注意事项 |
+|----------|-----------|----------|
+| MySQL | AUTO_INCREMENT、LIMIT、ON DUPLICATE KEY UPDATE | 部分 MySQL 8.0 特性不支持 |
+| PostgreSQL | SERIAL、LIMIT/OFFSET、RETURNING | 不支持 PostgreSQL 特有的数组类型 |
+| Oracle | SEQUENCE、DUAL 表、NVL 函数 | 不支持 PL/SQL |
+| SQL Server | IDENTITY、TOP、GETDATE() | 不支持 T-SQL |
+
+### 30.5 H2 初始化脚本
+
+H2 支持在连接时自动执行初始化脚本：
+
+```yaml
+spring:
+  datasource:
+    url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;INIT=RUNSCRIPT FROM 'classpath:db/schema.sql'
+```
+
+或者在 Spring Boot 配置中：
+
+```yaml
+spring:
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:db/schema.sql
+      data-locations: classpath:db/data.sql
+```
+
+### 30.6 H2 控制台（调试用）
+
+在测试环境中启用 H2 控制台，方便查看数据：
+
+```yaml
+spring:
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+```
+
+访问 `http://localhost:8080/h2-console`，使用以下连接信息：
+- JDBC URL: `jdbc:h2:mem:testdb`
+- User Name: `sa`
+- Password: 空
+
+### 30.7 H2 与 MySQL 语法差异
+
+即使使用 `MODE=MySQL`，H2 与真实 MySQL 仍有一些差异：
+
+| 特性 | MySQL | H2 | 解决方案 |
+|------|-------|-----|----------|
+| 自增主键 | `AUTO_INCREMENT` | `AUTO_INCREMENT` 或 `IDENTITY` | 使用 `AUTO_INCREMENT` |
+| 时间类型 | `DATETIME`、`TIMESTAMP` | `TIMESTAMP` | 使用 `TIMESTAMP` |
+| 文本类型 | `TEXT`、`LONGTEXT` | `CLOB` 或 `TEXT` | 使用 `TEXT` |
+| 布尔类型 | `TINYINT(1)` | `BOOLEAN` | 使用 `TINYINT` |
+| 索引命名 | 可重复 | 必须唯一 | 使用 `DROP TABLE IF EXISTS` 先删除表 |
+
+### 30.8 最佳实践
+
+1. **始终使用 `DB_CLOSE_DELAY=-1`**：确保多连接测试数据共享
+2. **使用 `DROP TABLE IF EXISTS`**：避免重复创建表和索引冲突
+3. **使用兼容模式**：`MODE=MySQL` 模拟生产环境数据库
+4. **分离 schema 和 data 脚本**：便于维护和复用
+5. **不同数据源使用不同数据库名称**：确保多数据源数据隔离
+
+```yaml
+# 推荐配置
+spring:
+  datasource:
+    dynamic:
+      datasource:
+        master:
+          url: jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1;MODE=MySQL
+        slave:
+          url: jdbc:h2:mem:slavedb;DB_CLOSE_DELAY=-1;MODE=MySQL
+```
+
